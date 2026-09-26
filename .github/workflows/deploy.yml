@@ -5,6 +5,11 @@ on:
     branches:
       - main
   workflow_dispatch:
+    inputs:
+      image_tag:
+        description: "Redeploy an existing build (full commit SHA) without rebuilding. Empty: build and deploy this ref."
+        required: false
+        default: ""
 
 # One deployment at a time; a newer push waits instead of racing the server.
 concurrency:
@@ -18,6 +23,7 @@ env:
 
 jobs:
   test:
+    if: ${{ !inputs.image_tag }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
@@ -71,18 +77,20 @@ jobs:
         run: |
           docker push --all-tags "$ECR_REGISTRY/$ECR_REPOSITORY"
 
+  # All deploy logic lives in scripts/remote.sh, which can also be run by hand
+  # (see docs/deployment.md) to deploy, check status or read logs.
   deploy:
     needs: build-and-push
+    if: ${{ !cancelled() && (needs.build-and-push.result == 'success' || (needs.build-and-push.result == 'skipped' && inputs.image_tag)) }}
     runs-on: ubuntu-latest
     permissions:
       id-token: write
       contents: read
-    env:
-      DEPLOY_PATH: ${{ vars.DEPLOY_PATH || '/opt/kubeman' }}
-      EC2_INSTANCE_ID: ${{ secrets.EC2_INSTANCE_ID }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.image_tag || github.sha }}
 
       - name: Configure AWS credentials via OIDC
         uses: aws-actions/configure-aws-credentials@v4
@@ -91,111 +99,5 @@ jobs:
           aws-region: ${{ env.AWS_REGION }}
           audience: sts.amazonaws.com
 
-      - name: Upload deployment files to S3
-        env:
-          ECR_REGISTRY: ${{ needs.build-and-push.outputs.registry }}
-          IMAGE_TAG: ${{ github.sha }}
-        run: |
-          echo "Uploading deployment files to S3..."
-          aws s3 cp compose.yaml s3://maimons-infra/kubeman/compose.yaml
-          aws s3 cp compose.prod.yml s3://maimons-infra/kubeman/compose.prod.yml
-          aws s3 cp deploy.sh s3://maimons-infra/kubeman/deploy.sh
-          aws s3 cp docker/Caddyfile s3://maimons-infra/kubeman/docker/Caddyfile
-
       - name: Deploy via SSM
-        env:
-          ECR_REGISTRY: ${{ needs.build-and-push.outputs.registry }}
-          IMAGE_TAG: ${{ github.sha }}
-        run: |
-          # Create deploy script with environment variables embedded
-          cat > /tmp/deploy-ssm.sh <<DEPLOY_SCRIPT
-          #!/bin/bash
-          set -euo pipefail
-          export DEPLOY_PATH=/opt/kubeman
-          export ECR_REGISTRY=$ECR_REGISTRY
-          export IMAGE_TAG=$IMAGE_TAG
-          export AWS_REGION=eu-central-1
-
-          WORK_DIR=\$(mktemp -d)
-          trap 'rm -rf \$WORK_DIR' EXIT
-          cd "\$WORK_DIR"
-
-          echo "→ Downloading deployment files from S3..."
-          aws s3 sync s3://maimons-infra/kubeman/ . --region \$AWS_REGION
-
-          mkdir -p "\$DEPLOY_PATH"
-          mv * "\$DEPLOY_PATH/" 2>/dev/null || true
-
-          echo "→ Patching compose.yaml (remove Caddyfile volume mount)..."
-          cd "\$DEPLOY_PATH"
-          sed -i '/docker\/Caddyfile/d' compose.yaml || true
-
-          echo "→ Running deploy script..."
-          chmod +x deploy.sh
-          ./deploy.sh
-          DEPLOY_SCRIPT
-
-          # Upload script to S3
-          aws s3 cp /tmp/deploy-ssm.sh s3://maimons-infra/kubeman/deploy-ssm.sh
-
-          # Send simple SSM command (no variable interpolation needed)
-          COMMAND_ID=$(aws ssm send-command \
-            --instance-ids "$EC2_INSTANCE_ID" \
-            --document-name "AWS-RunShellScript" \
-            --parameters commands='["cd /tmp && aws s3 cp s3://maimons-infra/kubeman/deploy-ssm.sh . && bash deploy-ssm.sh"]' \
-            --region "$AWS_REGION" \
-            --query 'Command.CommandId' \
-            --output text)
-
-          echo "SSM Command ID: $COMMAND_ID"
-
-          # Wait for command completion
-          for i in {1..90}; do
-            STATUS=$(aws ssm get-command-invocation \
-              --command-id "$COMMAND_ID" \
-              --instance-id "$EC2_INSTANCE_ID" \
-              --region "$AWS_REGION" \
-              --query 'Status' \
-              --output text 2>/dev/null || echo "Pending")
-
-            if [ "$STATUS" != "Pending" ] && [ "$STATUS" != "InProgress" ]; then
-              break
-            fi
-            printf "[%2d/90] Status: %s\r" "$i" "$STATUS"
-            sleep 2
-          done
-
-          echo ""
-          echo "Final status: $STATUS"
-
-          # Get output
-          OUTPUT=$(aws ssm get-command-invocation \
-            --command-id "$COMMAND_ID" \
-            --instance-id "$EC2_INSTANCE_ID" \
-            --region "$AWS_REGION" \
-            --query 'StandardOutputContent' \
-            --output text 2>/dev/null || echo "")
-
-          STDERR=$(aws ssm get-command-invocation \
-            --command-id "$COMMAND_ID" \
-            --instance-id "$EC2_INSTANCE_ID" \
-            --region "$AWS_REGION" \
-            --query 'StandardErrorContent' \
-            --output text 2>/dev/null || echo "")
-
-          if [ -n "$OUTPUT" ]; then
-            echo "=== Output ==="
-            echo "$OUTPUT"
-          fi
-
-          if [ -n "$STDERR" ]; then
-            echo "=== Errors ==="
-            echo "$STDERR" >&2
-          fi
-
-          if [ "$STATUS" != "Success" ]; then
-            echo "ERROR: Deployment failed with status: $STATUS" >&2
-            exit 1
-          fi
-
-          echo "✓ Deployment successful"
+        run: scripts/remote.sh deploy "${{ inputs.image_tag || github.sha }}"
