@@ -5,15 +5,21 @@
 services:
   kubeman:
     image: "${ECR_REGISTRY:?}/kubeman:web-${IMAGE_TAG:?}"
+    mem_limit: 256m
   kubeman-shell:
     image: "${ECR_REGISTRY:?}/kubeman:shell-${IMAGE_TAG:?}"
+    mem_limit: 384m
     # Never mount the server user's own ~/.kube or ~/.aws (mounts merge by target path).
     volumes:
       - ./kube:/home/operator/.kube:ro
       - ./aws:/home/operator/.aws:ro
   kubeman-aws:
     image: "${ECR_REGISTRY:?}/kubeman:shell-${IMAGE_TAG:?}"
+    mem_limit: 128m
     volumes:
       - ./aws:/home/operator/.aws:ro
   kubeman-bootstrap:
     image: "${ECR_REGISTRY:?}/kubeman:shell-${IMAGE_TAG:?}"
+    mem_limit: 128m
+  kubeman-gateway:
+    mem_limit: 128m
