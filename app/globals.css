@@ -644,3 +644,10 @@ body.is-resizing iframe { pointer-events: none; }
   .tile-banner { flex-wrap: wrap; } .tile-banner .primary, .tile-banner .secondary { height: 34px; font-size: 13px; margin-left: 0; }
   .cred-alert { height: 30px; font-size: 12px; }
 }
+.kubeconfig-facts { margin: 0; padding: 0; list-style: none; display: grid; gap: 6px; }
+.kubeconfig-facts li { display: grid; grid-template-columns: 140px 1fr; gap: 10px; font-size: 10px; line-height: 1.45; }
+.kubeconfig-facts b { color: #4d5a51; } .kubeconfig-facts span { color: var(--muted); overflow-wrap: anywhere; }
+.kubeconfig-facts code, .kubeconfig-yaml { font-family: var(--font-geist-mono), monospace; }
+.kubeconfig-facts code { font-size: 9.5px; color: var(--ink); background: #eef2ee; padding: 1px 4px; border-radius: 4px; }
+.kubeconfig-yaml { margin: 0; max-height: 340px; overflow: auto; padding: 12px; border-radius: 8px; background: var(--terminal); color: #dce8df; font-size: 10px; line-height: 1.5; white-space: pre; }
+@media (max-width: 760px) { .kubeconfig-facts li { grid-template-columns: 1fr; gap: 2px; font-size: 13px; } .kubeconfig-yaml { font-size: 11px; max-height: 45dvh; } }

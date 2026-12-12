@@ -26,6 +26,20 @@ if [[ ! -f "$working_config" ]]; then
 fi
 export KUBECONFIG="$working_config:$managed_config"
 
+# With merged files the first definition of a name wins, so a same-named
+# context in the copy (from a mounted kubeconfig or an earlier
+# `aws eks update-kubeconfig`) would bypass the connection's tunnel. KubeMan's
+# own connection always wins: drop the duplicate from the writable copy.
+if [[ -f "$managed_config" ]]; then
+  while IFS= read -r name; do
+    [[ -n "$name" ]] || continue
+    if kubectl --kubeconfig "$working_config" config get-contexts -o name 2>/dev/null | grep -Fqx -- "$name"; then
+      kubectl --kubeconfig "$working_config" config delete-context "$name" >/dev/null 2>&1
+      printf '\033[38;5;244mKubeMan: using the "%s" connection from Cluster connections (a same-named context in ~/.kube/config is ignored).\033[0m\n' "$name"
+    fi
+  done < <(kubectl --kubeconfig "$managed_config" config get-contexts -o name 2>/dev/null)
+fi
+
 if [[ -n "$requested_context" && "$requested_context" =~ ^[A-Za-z0-9._:@/-]+$ ]] \
   && kubectl config get-contexts -o name 2>/dev/null | grep -Fqx -- "$requested_context"; then
   kubectl config use-context "$requested_context" >/dev/null 2>&1

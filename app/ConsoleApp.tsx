@@ -5,7 +5,7 @@ import { type CSSProperties, type DragEvent as ReactDragEvent, type FormEvent, t
 import { ADMIN_PERMISSIONS, ApiError, type User, api, can } from "./api";
 import { AuditPanel, InviteModal, RolesPanel, UsersPanel, useAccess } from "./AccessAdmin";
 
-type ModalType = "credential" | "connection" | "credset";
+type ModalType = "credential" | "connection" | "credset" | "kubeconfig";
 /** A saved set of AWS keys (docker/kubeman_connections.py: save_credset). Never contains the keys. */
 type Credset = {
   id: string; name: string; accessKeyTail: string; temporary: boolean; expiresAt: string; expiresEstimated?: boolean;
@@ -104,6 +104,7 @@ export default function ConsoleApp({ user }: { user: User }) {
   const [testResults, setTestResults] = useState<Record<string, TestResult>>({});
   const [credsets, setCredsets] = useState<Credset[]>([]);
   const [credsetDraft, setCredsetDraft] = useState<Credset | null>(null);
+  const [kubeconfigContext, setKubeconfigContext] = useState("");
   // Re-render twice a minute so "updated 40s ago" / "expires in 12m" stay current.
   const [, setClock] = useState(0);
   useEffect(() => {
@@ -441,13 +442,15 @@ export default function ConsoleApp({ user }: { user: User }) {
       ? <ConnectionModal draft={connectionDraft} clusters={awsClusters} credsets={credsets} close={() => setModal(null)} submit={connectionDone} />
       : modal === "credset"
         ? <CredsetModal existing={credsetDraft} close={() => setModal(null)} saved={credsetDone} />
-        : null;
+        : modal === "kubeconfig"
+          ? <KubeconfigModal context={kubeconfigContext} canRefresh={can(user, "clusters:manage") && can(user, "credentials:manage")} close={() => setModal(null)} refreshed={(message) => { refreshConnections().catch(() => undefined); setDataRevision((revision) => revision + 1); setShellRevision((revision) => revision + 1); notify(message); }} />
+          : null;
 
   if (section === "admin") {
     return (
       <div className="admin-app" data-palette={palette}>
         <AdminHeader signOut={signOut} user={user} palette={palette} paletteOpen={paletteOpen} setPaletteOpen={setPaletteOpen} choosePalette={choosePalette} onBack={() => setSection("workspace")} />
-        <AdminView user={user} clusters={awsClusters} connections={connections} credsets={credsets} onCredset={openCredset} onCheckCredset={checkCredset} onDeleteCredset={deleteCredset} testResults={testResults} onCredential={() => setModal("credential")} onConnection={openConnection} onRemove={removeConnection} onTest={testConnection} notify={notify} />
+        <AdminView user={user} clusters={awsClusters} connections={connections} onKubeconfig={(context) => { setKubeconfigContext(context); setModal("kubeconfig"); }} credsets={credsets} onCredset={openCredset} onCheckCredset={checkCredset} onDeleteCredset={deleteCredset} testResults={testResults} onCredential={() => setModal("credential")} onConnection={openConnection} onRemove={removeConnection} onTest={testConnection} notify={notify} />
         {modalElement}
         {toast && <div className="toast">✓&nbsp;&nbsp;{toast}</div>}
       </div>
@@ -876,7 +879,7 @@ function AwsInfrastructure({ cluster, openAdmin }: { cluster?: AwsCluster; openA
 
 function InfraMetric({ label, value, detail }: { label: string; value: string; detail: string }) { return <div><span>{label}</span><strong>{value}</strong><small>{detail}</small></div>; }
 
-function AdminView({ user, clusters, connections, credsets, onCredset, onCheckCredset, onDeleteCredset, testResults, onCredential, onConnection, onRemove, onTest, notify }: { user: User; clusters: AwsCluster[]; connections: ClusterConnection[]; credsets: Credset[]; onCredset: (credset: Credset | null) => void; onCheckCredset: (credset: Credset) => void; onDeleteCredset: (credset: Credset) => void; testResults: Record<string, TestResult>; onCredential: () => void; onConnection: (draft: ConnectionDraft) => void; onRemove: (item: ClusterConnection) => void; onTest: (item: ClusterConnection) => void; notify: (message: string) => void }) {
+function AdminView({ user, clusters, connections, onKubeconfig, credsets, onCredset, onCheckCredset, onDeleteCredset, testResults, onCredential, onConnection, onRemove, onTest, notify }: { user: User; clusters: AwsCluster[]; connections: ClusterConnection[]; onKubeconfig: (context: string) => void; credsets: Credset[]; onCredset: (credset: Credset | null) => void; onCheckCredset: (credset: Credset) => void; onDeleteCredset: (credset: Credset) => void; testResults: Record<string, TestResult>; onCredential: () => void; onConnection: (draft: ConnectionDraft) => void; onRemove: (item: ClusterConnection) => void; onTest: (item: ClusterConnection) => void; notify: (message: string) => void }) {
   const access = useAccess(user);
   const [inviteOpen, setInviteOpen] = useState(false);
   const canCredentials = can(user, "credentials:manage");
@@ -889,7 +892,7 @@ function AdminView({ user, clusters, connections, credsets, onCredset, onCheckCr
     {can(user, "audit:view") && <AuditPanel />}
     <details className="admin-card admin-fold" open><summary><div><strong>EKS discovery</strong><span>Find EKS clusters and their network with saved credentials, a mounted profile or temporary keys</span></div><b>{clusters.length ? `${clusters.length} clusters` : "Not connected"}</b></summary><div className="admin-card-body"><div className="vault-notice"><span>◆</span><div><strong>Discover without storing raw secret values</strong><p>Access keys are used only for the discovery request. Cluster details and the assigned role are saved persistently.</p></div>{canCredentials && <button className="primary" onClick={onCredential}>{clusters.length ? "Refresh discovery" : "+ Connect & discover"}</button>}</div>{clusters.length ? <div className="discovered-clusters">{clusters.map((item) => { const linked = connections.find((connection) => connection.clusterName === item.name && connection.region === item.region); return <div className="discovered-cluster with-action" key={`${item.region}:${item.name}`}><div className="credential-icon">EKS</div><div><strong>{item.name}</strong><span>{item.region} · Kubernetes {item.version} · {item.vpc.VpcId} · {item.endpointPublicAccess ? "public" : "private"} endpoint</span><small title={item.assignedRoleArn}>Role: {item.assignedRoleName}</small></div><em className="healthy">{item.status}</em>{linked ? <span className="linked-context" title="Kubeconfig context">⎈ {linked.context}</span> : canConnections ? <button className="secondary" onClick={() => onConnection({ clusterName: item.name, region: item.region })}>Get kubeconfig</button> : <span />}</div>; })}</div> : <div className="credential-grid">{credentials.slice(0, 1).map(([name,type,account,status,rotated]) => <div className="credential-card muted-card" key={name}><div className="credential-icon">AWS</div><div><strong>Example: {name}</strong><span>{type} · account {account}</span><small>Connect credentials to replace this example</small></div><em className="healthy">{status}</em><button className="tiny-btn">•••</button></div>)}</div>}</div></details>
     <CredentialsPanel credsets={credsets} canManage={canCredentials} onAdd={() => onCredset(null)} onUpdate={onCredset} onCheck={onCheckCredset} onDelete={onDeleteCredset} />
-    <ConnectionsPanel connections={connections} results={testResults} canManage={canConnections} onAdd={() => onConnection({})} onEdit={(item) => onConnection({ existing: item })} onRemove={onRemove} onTest={onTest} />
+    <ConnectionsPanel connections={connections} results={testResults} canManage={canConnections} onKubeconfig={onKubeconfig} onAdd={() => onConnection({})} onEdit={(item) => onConnection({ existing: item })} onRemove={onRemove} onTest={onTest} />
     <details className="admin-card admin-fold"><summary><div><strong>Storage & persistence</strong><span>Application state, terminal homes, kubeconfigs, backups, and retention</span></div><b>All systems healthy</b></summary><div className="admin-card-body"><div className="storage-grid"><StorageRow name="Workspace database" detail="Users, roles, saved views, and audit metadata" value="48 MB" status="Encrypted"/><StorageRow name="Terminal home volumes" detail="Shell profiles, history, and user workspace files" value="1.8 GB" status="Persistent"/><StorageRow name="Kubeconfig references" detail="Read-only mounts and encrypted connection metadata" value="8 files" status="Protected"/><StorageRow name="Audit archive" detail="Immutable activity records · 90-day retention" value="612 MB" status="Backed up"/></div><div className="storage-foot"><span>Last backup completed today at 03:20 · next scheduled in 15 hours</span><button className="secondary" onClick={() => notify("Storage integrity check queued")}>Run integrity check</button></div></div></details>
   </div>{inviteOpen && <InviteModal access={access} close={() => setInviteOpen(false)} done={(message) => { setInviteOpen(false); notify(message); }} />}</main>;
 }
@@ -971,6 +974,43 @@ function CredentialsPanel({ credsets, canManage, onAdd, onUpdate, onCheck, onDel
       <div className="connection-actions">{canManage && <button className={state.tone === "bad" || state.tone === "warn" ? "primary" : "secondary"} onClick={() => onUpdate(item)}>Paste new</button>}<button className="secondary" onClick={() => onCheck(item)}>Check</button>{canManage && <button className="secondary danger" onClick={() => onDelete(item)}>Delete</button>}</div>
     </div>; })}</div> : <div className="connection-empty">No saved credentials yet. Add some here, or choose “New credentials” when you get a kubeconfig.</div>}
   </div></details>;
+}
+
+type KubeconfigView = { context: string; yaml: string; server: string; tlsServerName: string; endpoint: string; tunnel: { mode: TunnelMode; port?: number }; updatedAt: string; file: string };
+
+/** The generated kubeconfig for one connection, and how kubectl uses it. */
+function KubeconfigModal({ context, canRefresh, close, refreshed }: { context: string; canRefresh: boolean; close: () => void; refreshed: (message: string) => void }) {
+  const [revision, setRevision] = useState(0);
+  const view = useClusterData<KubeconfigView>(`/_km/aws/connections/kubeconfig?context=${encodeURIComponent(context)}&r=${revision}`, 0, 0);
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState("");
+  async function reread() {
+    setBusy(true); setMessage("");
+    try {
+      const result = await api<{ changed: string[] }>("/_km/aws/connections/refresh", { method: "POST", body: { context } });
+      const text = result.changed.length ? `Updated from AWS: ${result.changed.join(", ")}` : "Read from AWS again — nothing changed";
+      setMessage(text); setRevision((value) => value + 1); refreshed(`${context}: ${text}`);
+    } catch (failure) { setMessage(failure instanceof Error ? failure.message : "Refresh failed"); }
+    finally { setBusy(false); }
+  }
+  const data = view.data;
+  const host = data ? new URL(data.endpoint).hostname : "";
+  return <div className="modal-backdrop" onMouseDown={(event) => event.target === event.currentTarget && close()}><div className="modal modal-wide" role="dialog" aria-modal="true" aria-label={`Kubeconfig for ${context}`}>
+    <div className="modal-head"><div><h2>Kubeconfig · {context}</h2><p>Generated by KubeMan and used by the terminal and the tiles. The CA certificate is shortened here.</p></div><button type="button" className="close" onClick={close} aria-label="Close">×</button></div>
+    <div className="modal-body modal-scroll">
+      {!data ? (view.error ? <div className="modal-error">{view.error}</div> : <div className="tile-state small"><i className="tile-spinner" /></div>) : <>
+        <ul className="kubeconfig-facts">
+          <li><b>kubectl connects to</b><span><code>{data.server}</code>{data.tunnel.mode !== "none" ? ` — the ${data.tunnel.mode.toUpperCase()} tunnel's port inside KubeMan, forwarding to ${host}:443` : " — the EKS endpoint directly"}</span></li>
+          {data.tlsServerName && <li><b>Certificate checked for</b><span><code>{data.tlsServerName}</code> (the real EKS endpoint, so TLS still verifies through the tunnel)</span></li>}
+          <li><b>Sign-in</b><span>Each kubectl run calls <code>aws eks get-token</code> for a fresh token (valid about 15 minutes). The kubeconfig itself does not change between calls.</span></li>
+          <li><b>When to re-read</b><span>Only if the cluster changed in AWS (recreated, endpoint access switched, certificate rotated). Expired keys are fixed in AWS credentials, not here.</span></li>
+        </ul>
+        <pre className="kubeconfig-yaml">{data.yaml}</pre>
+        {message && <div className="credset-summary"><span>{message}</span></div>}
+      </>}
+    </div>
+    <div className="modal-foot"><button type="button" className="secondary" onClick={() => { if (data) navigator.clipboard?.writeText(data.yaml).catch(() => undefined); }} disabled={!data}>Copy</button>{canRefresh && <button type="button" className="secondary" onClick={reread} disabled={busy || !data}>{busy ? "Reading from AWS…" : "Re-read from AWS"}</button>}<button type="button" className="primary" onClick={close}>Done</button></div>
+  </div></div>;
 }
 
 function ModalShell({ title, description, busy, busyLabel, submitLabel, error, close, onSubmit, formRef, children }: { title: string; description: string; busy: boolean; busyLabel: string; submitLabel: string; error: string; close: () => void; onSubmit: (event: FormEvent<HTMLFormElement>) => void; formRef?: RefObject<HTMLFormElement | null>; children: React.ReactNode }) {
@@ -1129,14 +1169,14 @@ function TunnelBadge({ status, mode }: { status?: TunnelStatus; mode: TunnelMode
   return <span className={`tunnel-badge ${label}`} title={status?.message || undefined}><i />{mode.toUpperCase()} {label}</span>;
 }
 
-function ConnectionsPanel({ connections, results, canManage, onAdd, onEdit, onRemove, onTest }: { connections: ClusterConnection[]; results: Record<string, TestResult>; canManage: boolean; onAdd: () => void; onEdit: (item: ClusterConnection) => void; onRemove: (item: ClusterConnection) => void; onTest: (item: ClusterConnection) => void }) {
+function ConnectionsPanel({ connections, results, canManage, onKubeconfig, onAdd, onEdit, onRemove, onTest }: { connections: ClusterConnection[]; results: Record<string, TestResult>; canManage: boolean; onKubeconfig: (context: string) => void; onAdd: () => void; onEdit: (item: ClusterConnection) => void; onRemove: (item: ClusterConnection) => void; onTest: (item: ClusterConnection) => void }) {
   return <details className="admin-card admin-fold" open><summary><div><strong>Cluster connections</strong><span>Kubeconfig contexts with AWS IAM authentication, direct or through SSM / SSH tunnels</span></div><b>{connections.length ? `${connections.length} context${connections.length === 1 ? "" : "s"}` : "None yet"}</b></summary><div className="admin-card-body">
     <div className="vault-notice"><span>⎈</span><div><strong>Used by the terminal and every kubectl call</strong><p>Each connection becomes a kubeconfig context named after it. Pick it in the cluster selector to switch the terminal.</p></div>{canManage && <button className="primary" onClick={onAdd}>+ Get kubeconfig</button>}</div>
     {connections.length ? <div className="connection-list">{connections.map((item) => <div className="connection-row" key={item.context}>
       <div className="credential-icon">K8s</div>
       <div><strong>{item.context}</strong><span>{item.clusterName} · {item.region} · Kubernetes {item.version || "—"} · {item.endpointPublicAccess ? "public" : "private"} endpoint</span><small title={item.identityArn}>IAM: {item.auth === "credentials" ? <>saved credentials “{item.credentialName}”{item.credentialStatus && item.credentialStatus !== "ok" && item.credentialStatus !== "unknown" ? <em className="cred-flag"> {item.credentialStatus}</em> : null}</> : item.auth === "keys" ? "pasted credentials (this connection only)" : `profile ${item.profile}`}{item.roleArn ? ` → ${iamLabel(item.roleArn)}` : ""}</small></div>
       <div className="connection-route">{item.tunnel.mode === "none" ? <span className="tunnel-badge direct"><i />Direct</span> : <><TunnelBadge status={item.tunnelStatus} mode={item.tunnel.mode} /><small>{item.tunnel.mode === "ssm" ? (item.tunnel.targetName ? `📌 ${item.tunnel.targetName} · ${item.tunnel.target}` : item.tunnel.target) : `${item.tunnel.user}@${item.tunnel.host}${item.tunnel.sshPort && item.tunnel.sshPort !== 22 ? `:${item.tunnel.sshPort}` : ""}`}</small>{item.tunnelStatus?.message && item.tunnelStatus.state !== "up" && <small className="tunnel-error" title={item.tunnelStatus.message}>{item.tunnelStatus.message}</small>}</>}</div>
-      <div className="connection-actions"><button className="secondary" onClick={() => onTest(item)} disabled={results[item.context]?.running}>{results[item.context]?.running ? "Testing…" : "Test"}</button>{canManage && <><button className="secondary" onClick={() => onEdit(item)}>Edit</button><button className="secondary danger" onClick={() => onRemove(item)}>Remove</button></>}</div>
+      <div className="connection-actions"><button className="secondary" onClick={() => onTest(item)} disabled={results[item.context]?.running}>{results[item.context]?.running ? "Testing…" : "Test"}</button><button className="secondary" onClick={() => onKubeconfig(item.context)}>Kubeconfig</button>{canManage && <><button className="secondary" onClick={() => onEdit(item)}>Edit</button><button className="secondary danger" onClick={() => onRemove(item)}>Remove</button></>}</div>
       {results[item.context] && !results[item.context].running && <ol className="test-steps">{results[item.context].steps.map((entry) => <li key={entry.step} className={entry.ok ? "ok" : entry.required ? "fail" : "warn"}><b>{entry.ok ? "✓" : entry.required ? "✗" : "!"} {entry.step}</b><span>{entry.detail}</span></li>)}</ol>}
     </div>)}</div> : <div className="connection-empty">No kubeconfig contexts yet. {canManage ? "Use “Get kubeconfig” here or on a discovered cluster." : "Ask an administrator to add one."} The terminal still uses the mounted ~/.kube/config.</div>}
   </div></details>;

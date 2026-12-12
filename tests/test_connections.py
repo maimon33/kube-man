@@ -294,6 +294,38 @@ class InstancesTest(ConnectionTestCase):
         self.assertEqual(len(result["instances"]), 4)
 
 
+class KubeconfigViewTest(ConnectionTestCase):
+    def test_view_shows_the_tunnel_port_and_parses_as_yaml(self):
+        self.km.upsert({"clusterName": "prod", "region": "eu-central-1", "profile": "ops",
+                        "tunnel": {"mode": "ssm", "target": "i-0123456789abcdef0"}})
+        view = self.km.kubeconfig_view("prod")
+        self.assertEqual(view["server"], "https://kubeman-aws:17001")
+        self.assertEqual(view["tlsServerName"], "abc123.gr7.eu-central-1.eks.amazonaws.com")
+        self.assertIn("server: https://kubeman-aws:17001", view["yaml"])
+        self.assertIn("current-context: prod", view["yaml"])
+        self.assertIn("(8 chars)", view["yaml"])  # CA shortened for display
+        try:
+            import yaml
+        except ImportError:
+            return
+        config = yaml.safe_load(view["yaml"])
+        self.assertEqual(config["users"][0]["user"]["exec"]["args"][:2], ["--profile", "ops"])
+        self.assertEqual(config["clusters"][0]["cluster"]["tls-server-name"], "abc123.gr7.eu-central-1.eks.amazonaws.com")
+        self.assertEqual(config["contexts"][0], {"name": "prod", "context": {"cluster": "kubeman/prod", "user": "kubeman/prod"}})
+
+    def test_refresh_reads_the_cluster_again(self):
+        self.km.upsert({"clusterName": "prod", "region": "eu-central-1", "profile": "ops"})
+        os.environ["FAKE_EKS_ENDPOINT"] = "https://NEW999.gr7.eu-central-1.eks.amazonaws.com"
+        try:
+            result = self.km.refresh("prod")
+        finally:
+            os.environ.pop("FAKE_EKS_ENDPOINT")
+        self.assertEqual(result["changed"], ["endpoint"])
+        self.assertEqual(self.kubeconfig()["clusters"][0]["cluster"]["server"], "https://NEW999.gr7.eu-central-1.eks.amazonaws.com")
+        self.assertEqual(self.km.refresh("prod")["changed"], ["endpoint"])  # back to the fake default
+        self.assertEqual(self.km.refresh("prod")["changed"], [])
+
+
 class RelayTest(ConnectionTestCase):
     def test_relay_pipes_both_ways(self):
         target = socket.socket()

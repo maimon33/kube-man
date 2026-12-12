@@ -182,6 +182,12 @@ class Handler(BaseHTTPRequestHandler):
             return self.respond(200, connections.list_public(TUNNELS))
         if self.path == "/credentials":
             return self.respond(200, connections.list_credsets())
+        if self.path.startswith("/connections/kubeconfig?"):
+            try:
+                context = (parse_qs(urlparse(self.path).query).get("context") or [""])[0]
+                return self.respond(200, connections.kubeconfig_view(context))
+            except ValueError as error:
+                return self.respond(400, {"error": str(error)})
         url = urlparse(self.path)
         if url.path in ("/k8s/overview", "/k8s/events"):
             # Read-only views for the console tiles (permission checked by the gateway).
@@ -210,6 +216,7 @@ class Handler(BaseHTTPRequestHandler):
             "/connections/delete": lambda payload: connections.remove(str(payload.get("context", "")), TUNNELS),
             "/connections/test": lambda payload: connections.test_connection(str(payload.get("context", "")), TUNNELS),
             "/connections/instances": connections.list_instances,
+            "/connections/refresh": lambda payload: connections.refresh(str(payload.get("context", "")), TUNNELS),
             # Saved AWS credential sets.
             "/credentials": lambda payload: connections.save_credset(payload, TUNNELS),
             "/credentials/check": lambda payload: connections.check_credset(str(payload.get("id", ""))),

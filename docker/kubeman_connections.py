@@ -805,6 +805,88 @@ def build_kubeconfig(items):
     return config
 
 
+def _yaml(value, indent=0):
+    """Small YAML writer for kubeconfig-shaped data (dicts, lists, scalars)."""
+    pad = "  " * indent
+    if isinstance(value, dict):
+        lines = []
+        for key, item in value.items():
+            if isinstance(item, (dict, list)) and item:
+                lines.append(f"{pad}{key}:")
+                lines.append(_yaml(item, indent + 1))
+            else:
+                lines.append(f"{pad}{key}: {_scalar(item)}")
+        return "\n".join(lines)
+    if isinstance(value, list):
+        lines = []
+        for item in value:
+            if isinstance(item, dict) and item:
+                body = _yaml(item, indent + 1).split("\n")
+                lines.append(f"{pad}- {body[0].lstrip()}")
+                lines.extend(body[1:])
+            else:
+                lines.append(f"{pad}- {_scalar(item)}")
+        return "\n".join(lines)
+    return f"{pad}{_scalar(value)}"
+
+
+def _scalar(value):
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if value is None or value == {} or value == []:
+        return "null" if value is None else ("{}" if value == {} else "[]")
+    if isinstance(value, (int, float)):
+        return str(value)
+    text = str(value)
+    needs_quotes = (
+        text == "" or text != text.strip() or ": " in text or " #" in text or text.endswith(":")
+        or text[0] in "[]{},#&*!|>'\"%@`" or re.match(r"^[-?:](\s|$)", text)
+        or text.lower() in ("true", "false", "null", "yes", "no", "on", "off", "~")
+        or re.match(r"^[-+.\d][\d._eE+-]*$", text)
+    )
+    return json.dumps(text) if needs_quotes else text
+
+
+def kubeconfig_view(context):
+    """The kubeconfig KubeMan generated for one connection, as kubectl sees it
+    (CA shortened for display), with how it reaches the API server."""
+    record = next((item for item in load_connections() if item["context"] == context), None)
+    if not record:
+        raise ConnectionError_("No such connection")
+    cluster, user, ctx = kubeconfig_entry(record)
+    ca = cluster["cluster"]["certificate-authority-data"]
+    shown = {**cluster, "cluster": {**cluster["cluster"], "certificate-authority-data": f"{ca[:24]}…({len(ca)} chars)"}}
+    config = {"apiVersion": "v1", "kind": "Config", "current-context": context,
+              "clusters": [shown], "users": [user], "contexts": [ctx]}
+    tunnel = record.get("tunnel", {})
+    return {
+        "context": context, "yaml": _yaml(config) + "\n", "server": cluster["cluster"]["server"],
+        "tlsServerName": cluster["cluster"].get("tls-server-name", ""), "endpoint": record["endpoint"],
+        "tunnel": {"mode": tunnel.get("mode", "none"), "port": tunnel.get("port")},
+        "updatedAt": record.get("updatedAt", ""), "file": str(KUBECONFIG_FILE),
+    }
+
+
+def refresh(context, tunnels=None):
+    """Read the cluster from AWS again (endpoint, CA, version, access) and
+    rewrite its kubeconfig. Only needed if the cluster itself changed."""
+    with _lock:
+        items = load_connections()
+        record = next((item for item in items if item["context"] == context), None)
+        if not record:
+            raise ConnectionError_("No such connection")
+        details = describe(record, identity_env(record, session_name="kubeman-refresh"))
+        changed = [key for key in ("endpoint", "certificateAuthority", "version", "endpointPublicAccess", "endpointPrivateAccess", "vpcId")
+                   if record.get(key) != details.get(key)]
+        record.update(details)
+        record["refreshedAt"] = now_iso()
+        save_connections(items)
+        write_kubeconfig(items)
+        if tunnels and "endpoint" in changed:
+            tunnels.sync(items)
+        return {"connection": public_record(record, tunnels), "changed": changed}
+
+
 def write_kubeconfig(items):
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     temp = KUBECONFIG_FILE.with_name(KUBECONFIG_FILE.name + ".tmp")

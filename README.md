@@ -101,7 +101,13 @@ discovered cluster) creates a kubeconfig context for an EKS cluster:
 The terminal sees these contexts next to the mounted `~/.kube/config`; picking one
 in the cluster selector switches the terminal to it. **Test** calls `/version`
 through the same kubeconfig. Creating or changing connections needs both
-`clusters:manage` and `credentials:manage`.
+`clusters:manage` and `credentials:manage`. If the mounted `~/.kube/config` has a
+context with the same name, the connection's context wins in the terminal.
+
+**Kubeconfig** on a connection shows the generated entry (server, `tls-server-name`,
+the `aws eks get-token` exec). It does not change between calls: kubectl asks for a
+fresh token (about 15 minutes) on every run. Endpoint and CA only change if the
+cluster is recreated or its certificate rotated; **Re-read from AWS** picks that up.
 
 The IAM identity still needs access inside the cluster (an EKS access entry or an
 `aws-auth` mapping), and for SSM: `ssm:StartSession` on the instance and the
