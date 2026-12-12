@@ -49,6 +49,14 @@ def build_environment(payload):
         parsed = connections.parse_credentials(payload["credentials"])
         access_key, secret_key, session_token = parsed["accessKeyId"], parsed["secretAccessKey"], parsed["sessionToken"]
     profile = payload.get("profile", "").strip()
+    credential_id = str(payload.get("credentialId") or "").strip()
+    if credential_id:
+        # A saved credential set (Administration → AWS credentials).
+        if not connections.get_credset(credential_id):
+            raise ValueError("Those saved credentials no longer exist")
+        env["AWS_SHARED_CREDENTIALS_FILE"] = str(connections.AWS_CREDENTIALS_FILE)
+        profile = connections.credset_profile(credential_id)
+        access_key = secret_key = ""
     if access_key and secret_key:
         env["AWS_ACCESS_KEY_ID"] = access_key
         env["AWS_SECRET_ACCESS_KEY"] = secret_key
@@ -172,6 +180,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.respond(200, {"ok": True})
         if self.path == "/connections":
             return self.respond(200, connections.list_public(TUNNELS))
+        if self.path == "/credentials":
+            return self.respond(200, connections.list_credsets())
         url = urlparse(self.path)
         if url.path in ("/k8s/overview", "/k8s/events"):
             # Read-only views for the console tiles (permission checked by the gateway).
@@ -182,7 +192,7 @@ class Handler(BaseHTTPRequestHandler):
                 view = k8s.overview if url.path == "/k8s/overview" else k8s.events
                 return self.respond(200, view(context, namespace))
             except ValueError as error:
-                return self.respond(400, {"error": str(error)})
+                return self.respond(400, {"error": str(error), **getattr(error, "details", {})})
             except Exception:
                 return self.respond(500, {"error": "Reading the cluster failed unexpectedly"})
         if self.path == "/clusters":
@@ -200,6 +210,10 @@ class Handler(BaseHTTPRequestHandler):
             "/connections/delete": lambda payload: connections.remove(str(payload.get("context", "")), TUNNELS),
             "/connections/test": lambda payload: connections.test_connection(str(payload.get("context", "")), TUNNELS),
             "/connections/instances": connections.list_instances,
+            # Saved AWS credential sets.
+            "/credentials": lambda payload: connections.save_credset(payload, TUNNELS),
+            "/credentials/check": lambda payload: connections.check_credset(str(payload.get("id", ""))),
+            "/credentials/delete": lambda payload: connections.delete_credset(str(payload.get("id", ""))),
         }
         handler = routes.get(self.path)
         if not handler:
@@ -225,6 +239,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def start_tunnels():
+    k8s.TUNNELS = TUNNELS
     items = connections.load_connections()
     try:
         connections.write_kubeconfig(items)  # Regenerate in case the format changed.

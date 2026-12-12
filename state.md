@@ -278,8 +278,28 @@ real shell, Google-identity RBAC.
 - Terminal: on start it prints which context it uses and whether that context's tunnel
   port (kubeman-aws:<port>) is reachable from the shell container.
 
+## Saved AWS credentials and clearer failures (2026-12-12)
+
+- **AWS credentials** (Admin): named sets of keys (`~/.kubeman/credentials.json` metadata,
+  keys in `secrets/aws-credentials` as profile `kubeman-cred-<id>`). Connections, SSM
+  tunnels, instance listing and discovery pick a set; "Paste new" replaces the keys once and
+  restarts the tunnels that use it. Per-connection pasted keys still work for older connections.
+  API: `GET/POST /_km/aws/credentials`, `/credentials/check`, `/credentials/delete`
+  (list: `clusters:view`; changes: `credentials:manage`).
+- AWS reports no remaining lifetime for temporary keys. Exact expiry is read from pasted
+  JSON with `Expiration`; otherwise a "Valid for" choice gives an estimate (~). Shown as
+  "pasted 2h ago · ~expires in 1h", warning in the last 15 min.
+- Expired keys look like a plain 401 to the API server (`eks get-token` only presigns), so on
+  401 / credential errors the service asks STS (`get-caller-identity`, cached 30 s) and
+  answers with `code: credentials_expired|credentials_invalid|unauthorized|tunnel_down|
+  unreachable|timeout`. Tiles show the cause with the fix (Paste new credentials / Open
+  cluster connections) and keep the last data under a red banner; refresh spins while
+  loading and shows "updated/failed Xs ago". A workspace-bar chip flags the selected
+  connection's expired credentials.
+
 ## Session log
 
+- 2026-12-12 — Saved AWS credential sets; expiry estimate; clear expired/unauthorized/tunnel errors in tiles.
 - 2026-12-12 — Live Kubernetes/Flow/Events tiles; step-by-step connection test; terminal tunnel check.
 - 2026-12-12 — Gateway recreated on config change (fixes connections 404); SSM instance picker with pinned bastion.
 - 2026-12-12 — Phone layout and touch terminal mode.

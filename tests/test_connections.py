@@ -108,7 +108,7 @@ class ParseCredentialsTest(ConnectionTestCase):
 
     def test_credentials_file_block(self):
         creds = self.km.parse_credentials("[default]\n" + STATIC_KEYS)
-        self.assertEqual(creds, {"accessKeyId": "AKIAIOSFODNN7EXAMPLE", "secretAccessKey": "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", "sessionToken": ""})
+        self.assertEqual(creds, {"accessKeyId": "AKIAIOSFODNN7EXAMPLE", "secretAccessKey": "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", "sessionToken": "", "expiration": ""})
 
     def test_sts_json_and_export_credentials_json(self):
         sts = {"Credentials": {"AccessKeyId": "ASIAXAMPLEXAMPLE0002", "SecretAccessKey": "s" * 40, "SessionToken": "tok", "Expiration": "x"}}

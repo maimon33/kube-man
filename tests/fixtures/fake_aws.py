@@ -13,6 +13,15 @@ import sys
 import threading
 
 BAD_KEY = "AKIABADBADBADBAD0000"
+EXPIRED_KEY = "ASIAEXPIREDEXPIRED01"
+
+
+def check_key(key):
+    if key == BAD_KEY:
+        fail("The security token included in the request is invalid.")
+    if key == EXPIRED_KEY:
+        print("\nAn error occurred (ExpiredToken) when calling the GetCallerIdentity operation: The security token included in the request is expired", file=sys.stderr)
+        sys.exit(254)
 
 
 def fail(message, code=254):
@@ -28,8 +37,7 @@ def resolve_identity(args):
     profile = option(args, "--profile")
     if profile is None and os.environ.get("AWS_ACCESS_KEY_ID"):
         key = os.environ["AWS_ACCESS_KEY_ID"]
-        if key == BAD_KEY:
-            fail("The security token included in the request is invalid.")
+        check_key(key)
         return f"keys:{key}"
     profile = profile or os.environ.get("AWS_PROFILE") or "default"
     credentials_file = os.environ.get("AWS_SHARED_CREDENTIALS_FILE")
@@ -38,8 +46,8 @@ def resolve_identity(args):
         parser.read(credentials_file)
         if parser.has_section(profile):
             key = parser.get(profile, "aws_access_key_id")
-            if key == BAD_KEY:
-                fail("The security token included in the request is invalid.")
+            if words_command() != "eks get-token":  # get-token only presigns, like the real CLI
+                check_key(key)
             return f"file:{profile}:{key}"
     if profile in ("default", "ops", "maimon"):
         return f"profile:{profile}"
@@ -75,6 +83,18 @@ def forward(listen_port, host, port):
             continue
         threading.Thread(target=pipe, args=(client, upstream), daemon=True).start()
         threading.Thread(target=pipe, args=(upstream, client), daemon=True).start()
+
+
+def words_command():
+    flags, words, skip = {"--no-cli-pager"}, [], False
+    for arg in sys.argv[1:]:
+        if skip:
+            skip = False
+        elif arg.startswith("--"):
+            skip = arg not in flags
+        else:
+            words.append(arg)
+    return " ".join(words[:2])
 
 
 def main():

@@ -86,6 +86,10 @@ def main():
     if context not in contexts:
         print(f'error: context "{context}" does not exist', file=sys.stderr)
         return 1
+    flag = os.environ.get("FAKE_KUBECTL_UNAUTHORIZED_FILE")
+    if os.environ.get("FAKE_KUBECTL_UNAUTHORIZED") or (flag and os.path.exists(flag)):
+        print("error: You must be logged in to the server (Unauthorized)", file=sys.stderr)
+        return 1
     if "--raw" in args:
         path = option(args, "--raw")
         if path == "/version":

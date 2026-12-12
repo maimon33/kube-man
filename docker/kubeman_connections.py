@@ -44,6 +44,8 @@ AWS_CREDENTIALS_FILE = SECRETS_DIR / "aws-credentials"
 KNOWN_HOSTS_FILE = SECRETS_DIR / "known_hosts"
 # The SSM instance last chosen per account/region/VPC ("bastion"), offered first next time.
 BASTIONS_FILE = STATE_DIR / "bastions.json"
+# Saved AWS credential sets (metadata only; keys live in AWS_CREDENTIALS_FILE).
+CREDSETS_FILE = STATE_DIR / "credentials.json"
 
 # Name other containers use to reach the tunnels (the compose service name).
 TUNNEL_HOST = os.environ.get("KUBEMAN_TUNNEL_HOST", "kubeman-aws")
@@ -63,6 +65,7 @@ INSTANCE_RE = re.compile(r"^(i|mi)-[0-9a-f]{8,17}$")
 HOSTNAME_RE = re.compile(r"^(?=.{1,253}$)[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$")
 SSH_USER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]{0,31}$")
 ACCESS_KEY_RE = re.compile(r"^[A-Z0-9]{16,128}$")
+CREDSET_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,40}$")
 
 _lock = threading.RLock()
 
@@ -82,6 +85,7 @@ _KEY_ALIASES = {
     "aws_secret_access_key": "secretAccessKey", "secretaccesskey": "secretAccessKey",
     "aws_session_token": "sessionToken", "sessiontoken": "sessionToken",
     "aws_security_token": "sessionToken",
+    "expiration": "expiration", "aws_credential_expiration": "expiration",
 }
 _LINE_RE = re.compile(
     r"""^\s*(?:export\s+|set\s+|\$env:)?(?P<key>[A-Za-z_]+)\s*[=:]\s*(?P<q>["']?)(?P<value>[^"'\s,]+)(?P=q)\s*,?\s*$""",
@@ -133,7 +137,8 @@ def parse_credentials(text):
         raise ConnectionError_("The secret access key does not look valid")
     if access_key.startswith("ASIA") and not session_token:
         raise ConnectionError_("Temporary credentials (ASIA…) also need the session token")
-    return {"accessKeyId": access_key, "secretAccessKey": secret_key, "sessionToken": session_token}
+    return {"accessKeyId": access_key, "secretAccessKey": secret_key, "sessionToken": session_token,
+            "expiration": found.get("expiration", "")}
 
 
 def credentials_profile(context):
@@ -213,6 +218,9 @@ def identity_env(record, assume_role=True, session_name="kubeman"):
     if record["auth"] == "keys":
         env["AWS_SHARED_CREDENTIALS_FILE"] = str(AWS_CREDENTIALS_FILE)
         env["AWS_PROFILE"] = credentials_profile(record["context"])
+    elif record["auth"] == "credentials":
+        env["AWS_SHARED_CREDENTIALS_FILE"] = str(AWS_CREDENTIALS_FILE)
+        env["AWS_PROFILE"] = credset_profile(record["credentialId"])
     else:
         env["AWS_PROFILE"] = record["profile"]
     if assume_role and record.get("roleArn"):
@@ -232,6 +240,209 @@ def _temporary_keys_env(region, creds):
     if creds.get("sessionToken"):
         env["AWS_SESSION_TOKEN"] = creds["sessionToken"]
     return env
+
+
+# ------------------------------------------------------- credential sets ---
+
+def credset_profile(credential_id):
+    return f"kubeman-cred-{credential_id}"
+
+
+def load_credsets():
+    try:
+        data = json.loads(CREDSETS_FILE.read_text())
+        return [item for item in data.get("credentials", []) if isinstance(item, dict)]
+    except (OSError, json.JSONDecodeError):
+        return []
+
+
+def _save_credsets(items):
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    temp = CREDSETS_FILE.with_suffix(".tmp")
+    temp.write_text(json.dumps({"credentials": items}, indent=2))
+    os.chmod(temp, 0o600)
+    temp.replace(CREDSETS_FILE)
+
+
+def get_credset(credential_id):
+    return next((item for item in load_credsets() if item["id"] == credential_id), None)
+
+
+def _slug(name):
+    slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")[:40] or "credentials"
+    return slug if slug[0].isalnum() else f"c{slug}"[:40]
+
+
+AWS_EXPIRED_MARKERS = ("ExpiredToken", "expired", "RequestExpired")
+AWS_INVALID_MARKERS = ("InvalidClientTokenId", "UnrecognizedClient", "security token included in the request is invalid",
+                       "SignatureDoesNotMatch", "AuthFailure", "InvalidAccessKeyId")
+
+
+def classify_aws_error(message):
+    """'expired' / 'invalid' / '' for an AWS CLI error line."""
+    if any(marker in message for marker in AWS_EXPIRED_MARKERS):
+        return "expired"
+    if any(marker in message for marker in AWS_INVALID_MARKERS):
+        return "invalid"
+    return ""
+
+
+def _credset_env(credential_id, region="us-east-1"):
+    env = base_env()
+    env["AWS_REGION"] = env["AWS_DEFAULT_REGION"] = region
+    env["AWS_SHARED_CREDENTIALS_FILE"] = str(AWS_CREDENTIALS_FILE)
+    env["AWS_PROFILE"] = credset_profile(credential_id)
+    return env
+
+
+def _mark_credset(credential_id, **fields):
+    items = load_credsets()
+    for item in items:
+        if item["id"] == credential_id:
+            item.update(fields)
+    _save_credsets(items)
+
+
+def credset_usage(credential_id):
+    return [item["context"] for item in load_connections() if item.get("auth") == "credentials" and item.get("credentialId") == credential_id]
+
+
+def public_credset(item):
+    expires = item.get("expiresAt", "")
+    status = item.get("status", "unknown")
+    if status == "ok" and expires:
+        try:
+            if datetime.fromisoformat(expires.replace("Z", "+00:00")) <= datetime.now(timezone.utc):
+                status = "expired"
+        except ValueError:
+            pass
+    return {**item, "status": status, "usedBy": credset_usage(item["id"])}
+
+
+def list_credsets():
+    return {"credentials": [public_credset(item) for item in load_credsets()]}
+
+
+def save_credset(payload, tunnels=None):
+    """Create or replace a named set of AWS keys. Replacing keys (e.g. fresh
+    temporary credentials) updates every connection and tunnel using the set."""
+    with _lock:
+        credential_id = _clean(payload, "id", 64)
+        name = _clean(payload, "name", 80)
+        creds = parse_credentials(_clean(payload, "credentials", 8192))
+        items = load_credsets()
+        existing = next((item for item in items if item["id"] == credential_id), None) if credential_id else None
+        if credential_id and not existing:
+            raise ConnectionError_("Those saved credentials no longer exist")
+        if not existing:
+            if not name:
+                raise ConnectionError_("Give these credentials a name, e.g. the account or role")
+            credential_id = base = _slug(name)
+            counter = 2
+            while any(item["id"] == credential_id for item in items):
+                credential_id = f"{base[:37]}-{counter}"
+                counter += 1
+        identity = aws(_temporary_keys_env("us-east-1", creds), "sts", "get-caller-identity")
+        expires_at, estimated = _expiry(creds, payload.get("validForMinutes"))
+        store_credset_keys(credential_id, creds)
+        record = {
+            "id": credential_id, "name": name or existing["name"],
+            "accessKeyTail": creds["accessKeyId"][-4:], "temporary": bool(creds["sessionToken"]),
+            "expiresAt": expires_at, "expiresEstimated": estimated, "accountId": identity.get("Account", ""),
+            "identityArn": identity.get("Arn", ""), "updatedAt": now_iso(), "checkedAt": now_iso(),
+            "status": "ok", "message": "",
+        }
+        items = [item for item in items if item["id"] != credential_id] + [record]
+        items.sort(key=lambda item: item["name"].lower())
+        _save_credsets(items)
+        users = credset_usage(credential_id)
+        if tunnels and users:
+            tunnels.restart(users, load_connections())
+        return {"credential": public_credset(record), "refreshed": users}
+
+
+def _expiry(creds, valid_for_minutes):
+    """(ISO expiry, estimated?). Exact when the pasted text had an Expiration
+    (STS / export-credentials JSON); otherwise from the chosen 'valid for'."""
+    exact = creds.get("expiration", "")
+    if exact:
+        try:
+            moment = datetime.fromisoformat(exact.replace("Z", "+00:00"))
+            if moment.tzinfo is None:
+                moment = moment.replace(tzinfo=timezone.utc)
+            return moment.astimezone(timezone.utc).isoformat(), False
+        except ValueError:
+            pass
+    try:
+        minutes = int(valid_for_minutes or 0)
+    except (TypeError, ValueError):
+        minutes = 0
+    if creds.get("sessionToken") and 0 < minutes <= 7 * 24 * 60:
+        from datetime import timedelta
+        return (datetime.now(timezone.utc) + timedelta(minutes=minutes)).isoformat(), True
+    return "", False
+
+
+def store_credset_keys(credential_id, creds):
+    parser = _read_credentials_file()
+    section = credset_profile(credential_id)
+    if parser.has_section(section):
+        parser.remove_section(section)
+    parser.add_section(section)
+    parser.set(section, "aws_access_key_id", creds["accessKeyId"])
+    parser.set(section, "aws_secret_access_key", creds["secretAccessKey"])
+    if creds.get("sessionToken"):
+        parser.set(section, "aws_session_token", creds["sessionToken"])
+    _write_parser(parser)
+
+
+def check_credset(credential_id):
+    """Ask STS who these keys are; records ok / expired / invalid."""
+    if not get_credset(credential_id):
+        raise ConnectionError_("Those saved credentials no longer exist")
+    try:
+        identity = aws(_credset_env(credential_id), "sts", "get-caller-identity", timeout=20)
+        _mark_credset(credential_id, status="ok", message="", checkedAt=now_iso(), identityArn=identity.get("Arn", ""))
+    except (ConnectionError_, subprocess.TimeoutExpired) as error:
+        message = str(error) or "AWS did not respond"
+        _mark_credset(credential_id, status=classify_aws_error(message) or "error", message=message, checkedAt=now_iso())
+    return {"credential": public_credset(get_credset(credential_id))}
+
+
+def delete_credset(credential_id):
+    with _lock:
+        if not get_credset(credential_id):
+            raise ConnectionError_("Those saved credentials no longer exist")
+        users = credset_usage(credential_id)
+        if users:
+            raise ConnectionError_(f"Still used by {', '.join(users)}. Switch those connections to other credentials first.")
+        _save_credsets([item for item in load_credsets() if item["id"] != credential_id])
+        parser = _read_credentials_file()
+        if parser.remove_section(credset_profile(credential_id)):
+            _write_parser(parser)
+        return {"ok": True}
+
+
+def diagnose_identity(context):
+    """Why a connection's AWS identity might be failing: (code, message, credential).
+    code is 'credentials_expired', 'credentials_invalid' or '' (identity works)."""
+    record = next((item for item in load_connections() if item["context"] == context), None)
+    if not record:
+        return "", "", None
+    credset = get_credset(record.get("credentialId", "")) if record.get("auth") == "credentials" else None
+    try:
+        aws(identity_env(record, assume_role=bool(record.get("roleArn")), session_name="kubeman-check"), "sts", "get-caller-identity", timeout=20)
+    except (ConnectionError_, subprocess.TimeoutExpired) as error:
+        message = str(error) or "AWS did not respond"
+        kind = classify_aws_error(message)
+        if credset:
+            _mark_credset(credset["id"], status=kind or "error", message=message, checkedAt=now_iso())
+        if kind:
+            return f"credentials_{kind}", message, credset
+        return "aws_error", message, credset
+    if credset and credset.get("status") != "ok":
+        _mark_credset(credset["id"], status="ok", message="", checkedAt=now_iso())
+    return "", "", credset
 
 
 # ------------------------------------------------------------ connections ---
@@ -297,6 +508,7 @@ def validate_request(payload, existing):
     profile = _clean(payload, "profile", 64)
     role_arn = _clean(payload, "roleArn", 600)
     credentials_text = _clean(payload, "credentials", 8192)
+    credential_id = _clean(payload, "credentialId", 64)
     if not CLUSTER_RE.match(cluster):
         raise ConnectionError_("Enter the EKS cluster name")
     if not REGION_RE.match(region):
@@ -308,7 +520,11 @@ def validate_request(payload, existing):
     previous = next((item for item in existing if item["context"] == context), None)
 
     creds = None
-    if credentials_text:
+    if credential_id:
+        if not get_credset(credential_id):
+            raise ConnectionError_("Those saved credentials no longer exist")
+        auth = "credentials"
+    elif credentials_text:
         creds = parse_credentials(credentials_text)
         auth = "keys"
     elif profile:
@@ -365,6 +581,7 @@ def validate_request(payload, existing):
     record = {
         "context": context, "clusterName": cluster, "region": region,
         "auth": auth, "profile": profile if auth == "profile" else "",
+        "credentialId": credential_id if auth == "credentials" else "",
         "roleArn": role_arn, "tunnel": tunnel,
     }
     return record, creds, ssh_key
@@ -486,7 +703,7 @@ def upsert(payload, tunnels=None):
 
         if creds:
             store_credentials(record["context"], creds)
-        elif record["auth"] == "profile":
+        elif record["auth"] in ("profile", "credentials"):
             forget_credentials(record["context"])
         if ssh_key:
             _write_private(ssh_key_path(record["context"]), ssh_key)
@@ -527,6 +744,10 @@ def remove(context, tunnels=None):
 def public_record(record, tunnels=None):
     item = {key: value for key, value in record.items() if key != "certificateAuthority"}
     item["hasStoredCredentials"] = record["auth"] == "keys"
+    if record["auth"] == "credentials":
+        credset = get_credset(record.get("credentialId", "")) or {}
+        item["credentialName"] = credset.get("name", "(deleted)")
+        item["credentialStatus"] = credset.get("status", "unknown")
     if record.get("tunnel", {}).get("mode", "none") != "none":
         item["tunnelStatus"] = tunnels.status(record["context"]) if tunnels else {"state": "unknown"}
     return item
@@ -550,8 +771,8 @@ def kubeconfig_entry(record):
     else:
         cluster["server"] = record["endpoint"]
 
-    if record["auth"] == "keys":
-        profile = credentials_profile(record["context"])
+    if record["auth"] in ("keys", "credentials"):
+        profile = credentials_profile(record["context"]) if record["auth"] == "keys" else credset_profile(record["credentialId"])
         env = [{"name": "AWS_SHARED_CREDENTIALS_FILE", "value": str(AWS_CREDENTIALS_FILE)}]
     else:
         profile = record["profile"]
@@ -789,7 +1010,7 @@ class Relay:
 class Tunnel:
     def __init__(self, record):
         self.record = record
-        self.key = json.dumps({k: record.get(k) for k in ("tunnel", "endpoint", "auth", "profile", "roleArn", "region", "updatedAt")}, sort_keys=True)
+        self.key = json.dumps({k: record.get(k) for k in ("tunnel", "endpoint", "auth", "profile", "credentialId", "roleArn", "region", "updatedAt")}, sort_keys=True)
         self.process = None
         self.relay = None
         self.state = "starting"
@@ -879,6 +1100,7 @@ class Tunnel:
 
     def status(self):
         return {"state": self.state, "message": self.message, "since": self.since, "restarts": self.restarts,
+                "credentials": classify_aws_error(self.message) if self.state != "up" else "",
                 "port": self.record["tunnel"]["port"], "mode": self.record["tunnel"]["mode"]}
 
 
@@ -904,6 +1126,15 @@ class TunnelManager:
                     tunnel = Tunnel(record)
                     self.tunnels[context] = tunnel
                     tunnel.start()
+
+    def restart(self, contexts, items):
+        """Restart these tunnels now (e.g. their credentials were replaced), skipping the backoff."""
+        with self.lock:
+            for context in contexts:
+                tunnel = self.tunnels.pop(context, None)
+                if tunnel:
+                    tunnel.stop()
+        self.sync(items)
 
     def status(self, context):
         # No lock: starting an SSM tunnel can block on AWS for a while.

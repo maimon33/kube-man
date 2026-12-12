@@ -81,6 +81,25 @@
 		}
 	}
 
+	# Saved AWS credential sets. Listing (names, status; never keys) needs
+	# clusters:view; adding, replacing, checking and deleting need credentials:manage.
+	handle /_km/aws/credentials* {
+		@credRead expression `{method} == "GET" && {path} == "/_km/aws/credentials"`
+		@credWrite expression `{method} == "POST" && ({path} == "/_km/aws/credentials" || {path} == "/_km/aws/credentials/check" || {path} == "/_km/aws/credentials/delete")`
+		@credOther expression `!(({method} == "GET" && {path} == "/_km/aws/credentials") || ({method} == "POST" && ({path} == "/_km/aws/credentials" || {path} == "/_km/aws/credentials/check" || {path} == "/_km/aws/credentials/delete")))`
+		route {
+			respond @credOther "Not found" 404
+			forward_auth @credRead kubeman-bootstrap:7683 {
+				uri /auth/check?permission=clusters:view
+			}
+			forward_auth @credWrite kubeman-bootstrap:7683 {
+				uri /auth/check?permission=credentials:manage
+			}
+			uri strip_prefix /_km/aws
+			reverse_proxy kubeman-aws:7682
+		}
+	}
+
 	# Read-only cluster views for the console tiles (kubectl through the
 	# connection's kubeconfig and tunnel), served by kubeman-aws. GET only.
 	# Path matchers (not named ones) so they sort ahead of /_km/* below.

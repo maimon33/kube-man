@@ -32,9 +32,16 @@ export async function api<T>(path: string, init: { method?: string; body?: unkno
     body: init.body === undefined ? undefined : JSON.stringify(init.body),
   });
   const text = await response.text();
-  let data: { error?: string } = {};
+  let data: { error?: string } & Record<string, unknown> = {};
   try { data = text ? JSON.parse(text) : {}; } catch { /* Non-JSON error page from a proxy. */ }
   if (response.status === 401) window.location.reload();
-  if (!response.ok) throw new Error(data.error || `Request failed (${response.status})`);
+  if (!response.ok) throw new ApiError(data.error || `Request failed (${response.status})`, response.status, data);
   return data as T;
+}
+
+/** A failed request, with the server's JSON (e.g. `code`, `credentialId`) kept for the UI. */
+export class ApiError extends Error {
+  constructor(message: string, readonly status: number, readonly details: Record<string, unknown>) {
+    super(message);
+  }
 }

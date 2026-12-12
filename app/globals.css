@@ -618,3 +618,29 @@ body.is-resizing iframe { pointer-events: none; }
 .test-steps b { font-weight: 700; } .test-steps span { color: #4d5a51; overflow-wrap: anywhere; }
 .test-steps .ok b { color: #397149; } .test-steps .fail b, .test-steps .fail span { color: #a5443d; } .test-steps .warn b { color: #9a6a12; }
 @media (max-width: 760px) { .test-steps { grid-column: 1 / -1; } .test-steps li { grid-template-columns: 1fr; gap: 1px; font-size: 12px; } }
+
+/* Credentials & clearer live-tile failures */
+.tiny-btn.spinning { animation: tile-spin .9s linear infinite; pointer-events: none; }
+.tile-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin-top: 6px; }
+.tile-actions .primary, .tile-actions .secondary { margin: 0; }
+.tile-hint { color: var(--muted); font-size: 9.5px; }
+.tile-state.credentials .tile-state-icon { background: #fff1da; color: #8b5a12; }
+.tile-state.error .tile-state-icon { background: #fdeceb; color: #a5443d; }
+.tile-state.credentials.error .tile-state-icon { background: #fff1da; color: #8b5a12; }
+.tile-banner { display: flex; align-items: center; gap: 8px; }
+.tile-banner > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.tile-banner.error { background: #fdeceb; border-bottom-color: #f0cdc9; color: #9e403a; white-space: normal; }
+.tile-banner .primary, .tile-banner .secondary { flex: 0 0 auto; margin: 0 0 0 auto; height: 26px; padding: 0 10px; font-size: 9.5px; }
+.cred-alert { flex: 0 0 auto; height: 26px; border: 1px solid #f0cdc9; border-radius: 99px; background: #fdeceb; color: #9e403a; font-size: 10px; font-weight: 700; padding: 0 11px; cursor: pointer; white-space: nowrap; }
+.cred-alert:hover { background: #fbdedb; }
+.cred-flag { font-style: normal; font-weight: 700; color: #a5443d; text-transform: uppercase; font-size: .9em; }
+.credset-summary { display: grid; gap: 2px; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--line); background: #fafbfa; font-size: 9.5px; }
+.credset-summary b { font-size: 10px; } .credset-summary span { color: var(--muted); }
+.credset-summary.ok b { color: #397149; } .credset-summary.bad { border-color: #f0cdc9; background: #fff6f5; } .credset-summary.bad b { color: #a5443d; }
+.credset-summary.warn { border-color: #f3e2bd; background: #fffaf0; } .credset-summary.warn b { color: #9a6a12; }
+.admin-fold summary b.bad { background: #fdeceb; color: #a5443d; }
+@media (max-width: 760px) {
+  .tile-hint, .credset-summary { font-size: 12px; } .credset-summary b { font-size: 13px; }
+  .tile-banner { flex-wrap: wrap; } .tile-banner .primary, .tile-banner .secondary { height: 34px; font-size: 13px; margin-left: 0; }
+  .cred-alert { height: 30px; font-size: 12px; }
+}

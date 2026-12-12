@@ -2,25 +2,32 @@
 
 import { type CSSProperties, type DragEvent as ReactDragEvent, type FormEvent, type PointerEvent as ReactPointerEvent, type RefObject, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-import { ADMIN_PERMISSIONS, type User, api, can } from "./api";
+import { ADMIN_PERMISSIONS, ApiError, type User, api, can } from "./api";
 import { AuditPanel, InviteModal, RolesPanel, UsersPanel, useAccess } from "./AccessAdmin";
 
-type ModalType = "credential" | "connection";
+type ModalType = "credential" | "connection" | "credset";
+/** A saved set of AWS keys (docker/kubeman_connections.py: save_credset). Never contains the keys. */
+type Credset = {
+  id: string; name: string; accessKeyTail: string; temporary: boolean; expiresAt: string; expiresEstimated?: boolean;
+  accountId: string; identityArn: string; updatedAt: string; checkedAt: string;
+  status: "ok" | "expired" | "invalid" | "error" | "unknown"; message: string; usedBy: string[];
+};
 type PaneId = "resources" | "terminal" | "flow" | "events";
-type AwsCredentialInput = { profile: string; region: string; roleArn: string; credentials: string };
+type AwsCredentialInput = { profile: string; region: string; roleArn: string; credentials: string; credentialId: string };
 type TunnelMode = "none" | "ssm" | "ssh";
-type TunnelStatus = { state: "starting" | "connecting" | "up" | "down" | "error" | "stopped" | "unknown"; message?: string; since?: string; restarts?: number };
+type TunnelStatus = { state: "starting" | "connecting" | "up" | "down" | "error" | "stopped" | "unknown"; message?: string; since?: string; restarts?: number; credentials?: string };
 /** One kubeconfig context managed by KubeMan (see docker/kubeman_connections.py). */
 type ClusterConnection = {
-  context: string; clusterName: string; region: string; auth: "profile" | "keys"; profile: string; roleArn: string;
+  context: string; clusterName: string; region: string; auth: "profile" | "keys" | "credentials"; profile: string; roleArn: string;
   tunnel: { mode: TunnelMode; target?: string; targetName?: string; host?: string; user?: string; sshPort?: number; port?: number };
   endpoint: string; status: string; version: string; endpointPublicAccess: boolean; endpointPrivateAccess: boolean;
   identityArn: string; accountId: string; updatedAt: string; tunnelStatus?: TunnelStatus;
+  credentialId?: string; credentialName?: string; credentialStatus?: Credset["status"];
 };
 /** Prefill for the connection form: a discovered cluster, or an existing connection to edit. */
 type ConnectionDraft = { clusterName?: string; region?: string; existing?: ClusterConnection };
 type ConnectionInput = {
-  clusterName: string; region: string; context: string; profile: string; credentials: string; roleArn: string;
+  clusterName: string; region: string; context: string; profile: string; credentials: string; credentialId: string; roleArn: string;
   tunnel: { mode: TunnelMode; target?: string; targetName?: string; host?: string; user?: string; sshPort?: string; privateKey?: string };
 };
 /** A running EC2 instance offered as the SSM hop (see list_instances in kubeman_connections.py). */
@@ -95,6 +102,14 @@ export default function ConsoleApp({ user }: { user: User }) {
   const [connections, setConnections] = useState<ClusterConnection[]>([]);
   const [connectionDraft, setConnectionDraft] = useState<ConnectionDraft>({});
   const [testResults, setTestResults] = useState<Record<string, TestResult>>({});
+  const [credsets, setCredsets] = useState<Credset[]>([]);
+  const [credsetDraft, setCredsetDraft] = useState<Credset | null>(null);
+  // Re-render twice a minute so "updated 40s ago" / "expires in 12m" stay current.
+  const [, setClock] = useState(0);
+  useEffect(() => {
+    const timer = window.setInterval(() => setClock((tick) => tick + 1), 30000);
+    return () => window.clearInterval(timer);
+  }, []);
   const [shellBaseUrl, setShellBaseUrl] = useState("");
   const [shellRevision, setShellRevision] = useState(0);
   const [palette, setPalette] = useState("forest");
@@ -130,6 +145,7 @@ export default function ConsoleApp({ user }: { user: User }) {
     if (can(user, "clusters:view")) {
       // Prefer a cluster with a kubeconfig context; keep any choice already made.
       const choose = (name: string) => setSelectedCluster((current) => current === exampleCluster ? name : current);
+      api<{ credentials?: Credset[] }>("/_km/aws/credentials").then((data) => setCredsets(data.credentials ?? [])).catch(() => undefined);
       api<{ connections?: ClusterConnection[] }>("/_km/aws/connections")
         .then((data) => {
           setConnections(data.connections ?? []);
@@ -147,8 +163,12 @@ export default function ConsoleApp({ user }: { user: User }) {
   }, [user]);
 
   const refreshConnections = useCallback(async () => {
-    const data = await api<{ connections?: ClusterConnection[] }>("/_km/aws/connections");
+    const [data, saved] = await Promise.all([
+      api<{ connections?: ClusterConnection[] }>("/_km/aws/connections"),
+      api<{ credentials?: Credset[] }>("/_km/aws/credentials").catch(() => null),
+    ]);
     setConnections(data.connections ?? []);
+    if (saved) setCredsets(saved.credentials ?? []);
   }, []);
 
   // Tunnel status changes on its own (connect, drop, reconnect); poll while it matters.
@@ -197,6 +217,15 @@ export default function ConsoleApp({ user }: { user: User }) {
   const clusterEvents = useClusterData<ClusterEvents>(wantEvents ? `/_km/k8s/events?${query}` : "", eventsPaused ? 0 : 10000, dataRevision);
   const filteredEvents = useMemo(() => (clusterEvents.data?.events ?? []).filter((event) => eventFilter === "All" || event.type === eventFilter), [clusterEvents.data, eventFilter]);
 
+  // A tile found expired/rejected AWS credentials: reload connection status so the
+  // workspace bar (and the terminal's user) see it too.
+  const liveCode = String(overview.details.code ?? clusterEvents.details.code ?? "");
+  useEffect(() => {
+    if (!liveCode.startsWith("credentials_")) return;
+    const timer = window.setTimeout(() => { refreshConnections().catch(() => undefined); }, 0);
+    return () => window.clearTimeout(timer);
+  }, [liveCode, refreshConnections]);
+
   function chooseNamespace(value: string) {
     setNamespaces((current) => {
       const next = { ...current, [liveContext]: value };
@@ -214,6 +243,9 @@ export default function ConsoleApp({ user }: { user: User }) {
     URL.revokeObjectURL(link.href);
   }
 
+  const liveFix = { credentials: fixCredentials, admin: () => setSection("admin"), canFixCredentials: can(user, "credentials:manage") };
+  const credentialAlert = selectedConnection?.auth === "credentials" && selectedConnection.credentialStatus && ["expired", "invalid"].includes(selectedConnection.credentialStatus)
+    ? selectedConnection : null;
   const noKubeconfig = <ClusterEmpty cluster={selectedCluster} discovered={selectedClusterDetails} example={!awsClusters.length && !connections.length} canConnect={can(user, "credentials:manage") && can(user, "clusters:manage")} connect={() => openConnection(selectedClusterDetails ? { clusterName: selectedClusterDetails.name, region: selectedClusterDetails.region } : {})} openAdmin={() => setSection("admin")} />;
 
   const shellUrl = useMemo(() => shellBaseUrl
@@ -323,8 +355,15 @@ export default function ConsoleApp({ user }: { user: User }) {
     notify(discovered.length ? `${discovered.length} EKS cluster${discovered.length === 1 ? "" : "s"} discovered` : "AWS connected — no EKS clusters found in this scope");
   }
 
-  async function connectionDone(input: ConnectionInput) {
-    const result = await api<{ connection: ClusterConnection; warnings?: string[] }>("/_km/aws/connections", { method: "POST", body: input });
+  async function connectionDone(input: ConnectionInput & { newCredentials?: { name: string; credentials: string; validForMinutes: number } }) {
+    const { newCredentials, ...connection } = input;
+    if (newCredentials) {
+      // Save the pasted keys as a named set first, then point the connection at it.
+      const saved = await api<{ credential: Credset }>("/_km/aws/credentials", { method: "POST", body: newCredentials });
+      connection.credentialId = saved.credential.id;
+      connection.credentials = "";
+    }
+    const result = await api<{ connection: ClusterConnection; warnings?: string[] }>("/_km/aws/connections", { method: "POST", body: connection });
     await refreshConnections().catch(() => undefined);
     setModal(null);
     setSelectedCluster(result.connection.context);
@@ -358,17 +397,57 @@ export default function ConsoleApp({ user }: { user: User }) {
     }
   }
 
+  function openCredset(credset: Credset | null) {
+    setCredsetDraft(credset);
+    setModal("credset");
+  }
+
+  async function credsetDone(result: { credential: Credset; refreshed: string[] }) {
+    await refreshConnections().catch(() => undefined);
+    setModal(null);
+    setDataRevision((revision) => revision + 1);
+    setShellRevision((revision) => revision + (result.refreshed.includes(selectedCluster) ? 1 : 0));
+    notify(`Credentials “${result.credential.name}” saved${result.refreshed.length ? ` · ${result.refreshed.join(", ")} refreshed` : ""}`);
+  }
+
+  async function checkCredset(credset: Credset) {
+    try {
+      const result = await api<{ credential: Credset }>("/_km/aws/credentials/check", { method: "POST", body: { id: credset.id } });
+      await refreshConnections().catch(() => undefined);
+      notify(result.credential.status === "ok" ? `“${credset.name}” works` : `“${credset.name}”: ${result.credential.message || result.credential.status}`);
+    } catch (failure) { notify(failure instanceof Error ? failure.message : "Check failed"); }
+  }
+
+  async function deleteCredset(credset: Credset) {
+    if (!window.confirm(`Delete the saved credentials “${credset.name}”? The keys are removed from KubeMan.`)) return;
+    try {
+      await api("/_km/aws/credentials/delete", { method: "POST", body: { id: credset.id } });
+      await refreshConnections().catch(() => undefined);
+      notify(`“${credset.name}” deleted`);
+    } catch (failure) { notify(failure instanceof Error ? failure.message : "Delete failed"); }
+  }
+
+  const canFixCredentials = can(user, "credentials:manage");
+  /** "Paste new credentials" for a failing cluster view or connection. */
+  function fixCredentials(credentialId?: string) {
+    const credset = credsets.find((item) => item.id === credentialId);
+    if (credset && canFixCredentials) openCredset(credset);
+    else setSection("admin");
+  }
+
   const modalElement = modal === "credential"
-    ? <DiscoveryModal close={() => setModal(null)} submit={discoveryDone} />
+    ? <DiscoveryModal credsets={credsets} close={() => setModal(null)} submit={discoveryDone} />
     : modal === "connection"
-      ? <ConnectionModal draft={connectionDraft} clusters={awsClusters} close={() => setModal(null)} submit={connectionDone} />
-      : null;
+      ? <ConnectionModal draft={connectionDraft} clusters={awsClusters} credsets={credsets} close={() => setModal(null)} submit={connectionDone} />
+      : modal === "credset"
+        ? <CredsetModal existing={credsetDraft} close={() => setModal(null)} saved={credsetDone} />
+        : null;
 
   if (section === "admin") {
     return (
       <div className="admin-app" data-palette={palette}>
         <AdminHeader signOut={signOut} user={user} palette={palette} paletteOpen={paletteOpen} setPaletteOpen={setPaletteOpen} choosePalette={choosePalette} onBack={() => setSection("workspace")} />
-        <AdminView user={user} clusters={awsClusters} connections={connections} testResults={testResults} onCredential={() => setModal("credential")} onConnection={openConnection} onRemove={removeConnection} onTest={testConnection} notify={notify} />
+        <AdminView user={user} clusters={awsClusters} connections={connections} credsets={credsets} onCredset={openCredset} onCheckCredset={checkCredset} onDeleteCredset={deleteCredset} testResults={testResults} onCredential={() => setModal("credential")} onConnection={openConnection} onRemove={removeConnection} onTest={testConnection} notify={notify} />
         {modalElement}
         {toast && <div className="toast">✓&nbsp;&nbsp;{toast}</div>}
       </div>
@@ -444,6 +523,7 @@ export default function ConsoleApp({ user }: { user: User }) {
             : selectedClusterDetails ? `${selectedClusterDetails.status} · no kubeconfig` : "No cluster connected"}{selectedConnection?.version || selectedClusterDetails?.version ? ` · EKS ${selectedConnection?.version || selectedClusterDetails?.version}` : ""}</span>
           <span className="role-context" title={selectedConnection?.identityArn ?? selectedClusterDetails?.assignedRoleArn ?? "Connect AWS credentials to discover the assigned role"}>Role: {selectedConnection ? iamLabel(selectedConnection.roleArn || selectedConnection.identityArn) : selectedClusterDetails?.assignedRoleName ?? "not discovered"}</span>
           {selectedConnection && selectedConnection.tunnel.mode !== "none" && <TunnelBadge status={selectedConnection.tunnelStatus} mode={selectedConnection.tunnel.mode} />}
+          {credentialAlert && <button className="cred-alert" onClick={() => fixCredentials(credentialAlert.credentialId)}>⚠ AWS credentials “{credentialAlert.credentialName}” {credentialAlert.credentialStatus} · Paste new</button>}
           <div className="workspace-tools">
             <div className="widget-picker">
               <button className="add-widget" aria-expanded={tileMenuOpen} onClick={() => setTileMenuOpen((open) => !open)}>＋ Add tile</button>
@@ -467,10 +547,10 @@ export default function ConsoleApp({ user }: { user: User }) {
 
         <div className={`workspace-grid layout-${layout} split-${splitDirection}`} style={gridStyle}>
           {visibleTiles.includes("resources") &&
-          <Pane {...movementProps("resources")} id="resources" title="Kubernetes" subtitle={liveContext ? `${liveContext} · ${namespace || "all namespaces"}` : selectedCluster} collapsed={collapsed.has("resources")} toggle={togglePane} remove={removeTile} actions={<><div className="segmented">{["Workloads", "Network", "AWS infra"].map((scope) => <button key={scope} className={resourceScope === scope ? "active" : ""} onClick={() => setResourceScope(scope)}>{scope}</button>)}</div>{liveContext && <NamespaceSelect value={namespace} options={overview.data?.namespaces ?? []} onChange={chooseNamespace} />}<button className="tiny-btn" title="Refresh" aria-label="Refresh" onClick={() => setDataRevision((revision) => revision + 1)}>↻</button></>}>
+          <Pane {...movementProps("resources")} id="resources" title="Kubernetes" subtitle={liveContext ? `${liveContext} · ${namespace || "all namespaces"}${overview.at ? ` · ${overview.error ? "failed" : "updated"} ${ago(new Date(overview.at).toISOString())} ago` : ""}` : selectedCluster} collapsed={collapsed.has("resources")} toggle={togglePane} remove={removeTile} actions={<><div className="segmented">{["Workloads", "Network", "AWS infra"].map((scope) => <button key={scope} className={resourceScope === scope ? "active" : ""} onClick={() => setResourceScope(scope)}>{scope}</button>)}</div>{liveContext && <NamespaceSelect value={namespace} options={overview.data?.namespaces ?? []} onChange={chooseNamespace} />}<button className={`tiny-btn ${overview.refreshing ? "spinning" : ""}`} title={overview.at ? `Refresh (updated ${ago(new Date(overview.at).toISOString())} ago)` : "Refresh"} aria-label="Refresh" onClick={() => setDataRevision((revision) => revision + 1)}>↻</button></>}>
             {resourceScope === "AWS infra" ? <AwsInfrastructure cluster={selectedClusterDetails} openAdmin={() => setSection("admin")} />
               : !liveContext ? noKubeconfig
-                : <LiveState data={overview} what="cluster" retry={() => setDataRevision((revision) => revision + 1)}>{overview.data && <ResourcesView data={overview.data} scope={resourceScope} allNamespaces={!namespace} />}</LiveState>}
+                : <LiveState data={overview} what="cluster" retry={() => setDataRevision((revision) => revision + 1)} fix={liveFix}>{overview.data && <ResourcesView data={overview.data} scope={resourceScope} allNamespaces={!namespace} />}</LiveState>}
           </Pane>}
 
           {visibleTiles.includes("terminal") &&
@@ -481,15 +561,15 @@ export default function ConsoleApp({ user }: { user: User }) {
           </Pane>}
 
           {visibleTiles.includes("flow") &&
-          <Pane {...movementProps("flow")} id="flow" title="Resource flow" subtitle={liveContext ? `Ingress → Service → workload · ${namespace || "all namespaces"}` : "Ingress → Service → workload"} collapsed={collapsed.has("flow")} toggle={togglePane} remove={removeTile} actions={<>{liveContext && <NamespaceSelect value={namespace} options={overview.data?.namespaces ?? []} onChange={chooseNamespace} />}<button className="tiny-btn" title="Refresh" aria-label="Refresh" onClick={() => setDataRevision((revision) => revision + 1)}>↻</button></>}>
-            {!liveContext ? noKubeconfig : <LiveState data={overview} what="cluster" retry={() => setDataRevision((revision) => revision + 1)}>{overview.data && <FlowGraph flow={overview.data.flow} allNamespaces={!namespace} />}</LiveState>}
+          <Pane {...movementProps("flow")} id="flow" title="Resource flow" subtitle={liveContext ? `Ingress → Service → workload · ${namespace || "all namespaces"}` : "Ingress → Service → workload"} collapsed={collapsed.has("flow")} toggle={togglePane} remove={removeTile} actions={<>{liveContext && <NamespaceSelect value={namespace} options={overview.data?.namespaces ?? []} onChange={chooseNamespace} />}<button className={`tiny-btn ${overview.refreshing ? "spinning" : ""}`} title={overview.at ? `Refresh (updated ${ago(new Date(overview.at).toISOString())} ago)` : "Refresh"} aria-label="Refresh" onClick={() => setDataRevision((revision) => revision + 1)}>↻</button></>}>
+            {!liveContext ? noKubeconfig : <LiveState data={overview} what="cluster" retry={() => setDataRevision((revision) => revision + 1)} fix={liveFix}>{overview.data && <FlowGraph flow={overview.data.flow} allNamespaces={!namespace} />}</LiveState>}
           </Pane>}
 
           {visibleTiles.includes("events") &&
           <Pane {...movementProps("events")} id="events" title="Events" subtitle={clusterEvents.data ? `${clusterEvents.data.total} events · ${clusterEvents.data.warnings} warnings${eventsPaused ? " · paused" : ""}` : liveContext ? `${liveContext} · ${namespace || "all namespaces"}` : selectedCluster} collapsed={collapsed.has("events")} toggle={togglePane} remove={removeTile} actions={<>{liveContext && <NamespaceSelect value={namespace} options={overview.data?.namespaces ?? []} onChange={chooseNamespace} />}<button className={`tiny-btn ${eventsPaused ? "active" : ""}`} title={eventsPaused ? "Resume live updates" : "Pause live updates"} aria-label={eventsPaused ? "Resume live updates" : "Pause live updates"} onClick={() => setEventsPaused((paused) => !paused)}>{eventsPaused ? "▶" : "Ⅱ"}</button><button className="tiny-btn" title="Download as JSON" aria-label="Download events as JSON" disabled={!clusterEvents.data} onClick={downloadEvents}>⇩</button></>}>
             {!liveContext ? noKubeconfig : <>
               <div className="event-filters">{([["All", clusterEvents.data?.total], ["Warning", clusterEvents.data?.warnings], ["Normal", clusterEvents.data ? clusterEvents.data.total - clusterEvents.data.warnings : undefined]] as const).map(([filter, count]) => <button key={filter} className={`filter-chip ${eventFilter === filter ? "active" : ""}`} onClick={() => setEventFilter(filter)}>{filter === "Warning" ? "Warnings" : filter}{count !== undefined ? ` ${count}` : ""}</button>)}</div>
-              <LiveState data={clusterEvents} what="events" retry={() => setDataRevision((revision) => revision + 1)}>
+              <LiveState data={clusterEvents} what="events" retry={() => setDataRevision((revision) => revision + 1)} fix={liveFix}>
                 <div className="event-list">{filteredEvents.length ? filteredEvents.map((event, index) => <div className="event" key={`${event.time}-${event.namespace}-${event.name}-${event.reason}-${index}`}><span className="event-time" title={event.time ? new Date(event.time).toLocaleString() : ""}>{ago(event.time)}</span><i className={`event-dot ${event.type === "Warning" ? "warn" : ""}`} /><div className="event-text"><strong>{event.reason} · {event.kind.toLowerCase()}/{event.name}</strong><span>{event.message}{event.count > 1 ? ` (×${event.count})` : ""}{!namespace && event.namespace ? ` · ${event.namespace}` : ""}</span></div></div>) : <div className="tile-state small"><p>{eventFilter === "All" ? "No events right now. Kubernetes keeps events for about an hour." : `No ${eventFilter.toLowerCase()} events.`}</p></div>}</div>
               </LiveState>
             </>}
@@ -519,32 +599,68 @@ function Pane({ id, title, subtitle, collapsed, toggle, remove, actions, termina
 /** Fetch a cluster view and keep it fresh. Data belongs to its URL, so switching
  * cluster or namespace never shows the previous one's numbers. */
 function useClusterData<T>(url: string, intervalMs: number, revision: number) {
-  const [state, setState] = useState<{ url: string; data: T | null; error: string; at: number }>({ url: "", data: null, error: "", at: 0 });
+  const [state, setState] = useState<{ url: string; data: T | null; error: string; details: Record<string, unknown>; at: number; pending: boolean }>({ url: "", data: null, error: "", details: {}, at: 0, pending: false });
   useEffect(() => {
     if (!url) return;
     let cancelled = false;
     const load = () => {
       if (document.hidden) return;
+      setState((current) => ({ ...current, pending: true }));
       api<T>(url)
-        .then((data) => { if (!cancelled) setState({ url, data, error: "", at: Date.now() }); })
-        .catch((failure) => { if (!cancelled) setState((current) => ({ url, data: current.url === url ? current.data : null, error: failure instanceof Error ? failure.message : "Request failed", at: Date.now() })); });
+        .then((data) => { if (!cancelled) setState({ url, data, error: "", details: {}, at: Date.now(), pending: false }); })
+        .catch((failure) => {
+          if (cancelled) return;
+          setState((current) => ({
+            url, data: current.url === url ? current.data : null, at: Date.now(), pending: false,
+            error: failure instanceof Error ? failure.message : "Request failed",
+            details: failure instanceof ApiError ? failure.details : {},
+          }));
+        });
     };
-    load();
+    // Deferred so the first request starts outside the effect body.
+    const first = window.setTimeout(load, 0);
     const timer = intervalMs > 0 ? window.setInterval(load, intervalMs) : undefined;
     const onVisible = () => { if (!document.hidden) load(); };
     document.addEventListener("visibilitychange", onVisible);
-    return () => { cancelled = true; window.clearInterval(timer); document.removeEventListener("visibilitychange", onVisible); };
+    return () => { cancelled = true; window.clearTimeout(first); window.clearInterval(timer); document.removeEventListener("visibilitychange", onVisible); };
   }, [url, intervalMs, revision]);
   const current = state.url === url;
-  return { data: current ? state.data : null, error: current ? state.error : "", loading: Boolean(url) && !current, at: current ? state.at : 0 };
+  return {
+    data: current ? state.data : null, error: current ? state.error : "", details: current ? state.details : {},
+    loading: Boolean(url) && !current, refreshing: Boolean(url) && state.pending, at: current ? state.at : 0,
+  };
 }
 
-type LiveData = { data: unknown; error: string; loading: boolean };
+type LiveData = { data: unknown; error: string; details: Record<string, unknown>; loading: boolean; refreshing: boolean };
+type LiveFix = { credentials: (credentialId?: string) => void; admin: () => void; canFixCredentials: boolean };
 
-function LiveState({ data, what, retry, children }: { data: LiveData; what: string; retry: () => void; children: React.ReactNode }) {
+/** The action that fixes a failing cluster view, by the server's error code. */
+function FixAction({ details, fix }: { details: Record<string, unknown>; fix: LiveFix }) {
+  const code = String(details.code ?? "");
+  if (code.startsWith("credentials_")) {
+    return fix.canFixCredentials
+      ? <button className="primary" onClick={() => fix.credentials(String(details.credentialId ?? ""))}>Paste new credentials</button>
+      : <span className="tile-hint">Ask an administrator to refresh the AWS credentials.</span>;
+  }
+  if (code === "tunnel_down" || code === "unreachable" || code === "unauthorized") return <button className="secondary" onClick={fix.admin}>Open cluster connections</button>;
+  return null;
+}
+
+const ERROR_TITLES: Record<string, string> = {
+  credentials_expired: "AWS credentials expired", credentials_invalid: "AWS rejected the credentials",
+  unauthorized: "The cluster refused this identity", tunnel_down: "The tunnel is down",
+  unreachable: "Can’t reach the Kubernetes API", timeout: "The Kubernetes API is not answering",
+};
+
+function LiveState({ data, what, retry, fix, children }: { data: LiveData; what: string; retry: () => void; fix: LiveFix; children: React.ReactNode }) {
+  const code = String(data.details.code ?? "");
   if (data.loading && !data.data) return <div className="tile-state"><i className="tile-spinner" /><p>Loading {what}…</p></div>;
-  if (data.error && !data.data) return <div className="tile-state error"><strong>Couldn&apos;t read the {what}</strong><p>{data.error}</p><button className="secondary" onClick={retry}>Try again</button></div>;
-  return <>{data.error && <div className="tile-banner" title={data.error}>Showing the last data — {data.error}</div>}{children}</>;
+  if (data.error && !data.data) return <div className={`tile-state error ${code.startsWith("credentials_") ? "credentials" : ""}`}>
+    <span className="tile-state-icon">{code.startsWith("credentials_") ? "⚿" : "!"}</span>
+    <strong>{ERROR_TITLES[code] ?? `Couldn’t read the ${what}`}</strong><p>{data.error}</p>
+    <div className="tile-actions"><FixAction details={data.details} fix={fix} /><button className="secondary" onClick={retry} disabled={data.refreshing}>{data.refreshing ? "Trying…" : "Try again"}</button></div>
+  </div>;
+  return <>{data.error && <div className={`tile-banner ${code ? "error" : ""}`} title={data.error}><span><b>{ERROR_TITLES[code] ?? "Update failed"}</b> — showing data from before. {data.error}</span><FixAction details={data.details} fix={fix} /></div>}{children}</>;
 }
 
 function ClusterEmpty({ cluster, discovered, example, canConnect, connect, openAdmin }: { cluster: string; discovered?: AwsCluster; example: boolean; canConnect: boolean; connect: () => void; openAdmin: () => void }) {
@@ -760,7 +876,7 @@ function AwsInfrastructure({ cluster, openAdmin }: { cluster?: AwsCluster; openA
 
 function InfraMetric({ label, value, detail }: { label: string; value: string; detail: string }) { return <div><span>{label}</span><strong>{value}</strong><small>{detail}</small></div>; }
 
-function AdminView({ user, clusters, connections, testResults, onCredential, onConnection, onRemove, onTest, notify }: { user: User; clusters: AwsCluster[]; connections: ClusterConnection[]; testResults: Record<string, TestResult>; onCredential: () => void; onConnection: (draft: ConnectionDraft) => void; onRemove: (item: ClusterConnection) => void; onTest: (item: ClusterConnection) => void; notify: (message: string) => void }) {
+function AdminView({ user, clusters, connections, credsets, onCredset, onCheckCredset, onDeleteCredset, testResults, onCredential, onConnection, onRemove, onTest, notify }: { user: User; clusters: AwsCluster[]; connections: ClusterConnection[]; credsets: Credset[]; onCredset: (credset: Credset | null) => void; onCheckCredset: (credset: Credset) => void; onDeleteCredset: (credset: Credset) => void; testResults: Record<string, TestResult>; onCredential: () => void; onConnection: (draft: ConnectionDraft) => void; onRemove: (item: ClusterConnection) => void; onTest: (item: ClusterConnection) => void; notify: (message: string) => void }) {
   const access = useAccess(user);
   const [inviteOpen, setInviteOpen] = useState(false);
   const canCredentials = can(user, "credentials:manage");
@@ -771,7 +887,8 @@ function AdminView({ user, clusters, connections, testResults, onCredential, onC
     {can(user, "users:view") && <UsersPanel user={user} access={access} notify={notify} invite={() => setInviteOpen(true)} />}
     {can(user, "users:view") && <RolesPanel user={user} access={access} notify={notify} />}
     {can(user, "audit:view") && <AuditPanel />}
-    <details className="admin-card admin-fold" open><summary><div><strong>AWS credential vault & EKS discovery</strong><span>Connect a mounted profile or temporary credentials, then pull clusters and infrastructure</span></div><b>{clusters.length ? `${clusters.length} clusters` : "Not connected"}</b></summary><div className="admin-card-body"><div className="vault-notice"><span>◆</span><div><strong>Discover without storing raw secret values</strong><p>Access keys are used only for the discovery request. Cluster details and the assigned role are saved persistently.</p></div>{canCredentials && <button className="primary" onClick={onCredential}>{clusters.length ? "Refresh discovery" : "+ Connect & discover"}</button>}</div>{clusters.length ? <div className="discovered-clusters">{clusters.map((item) => { const linked = connections.find((connection) => connection.clusterName === item.name && connection.region === item.region); return <div className="discovered-cluster with-action" key={`${item.region}:${item.name}`}><div className="credential-icon">EKS</div><div><strong>{item.name}</strong><span>{item.region} · Kubernetes {item.version} · {item.vpc.VpcId} · {item.endpointPublicAccess ? "public" : "private"} endpoint</span><small title={item.assignedRoleArn}>Role: {item.assignedRoleName}</small></div><em className="healthy">{item.status}</em>{linked ? <span className="linked-context" title="Kubeconfig context">⎈ {linked.context}</span> : canConnections ? <button className="secondary" onClick={() => onConnection({ clusterName: item.name, region: item.region })}>Get kubeconfig</button> : <span />}</div>; })}</div> : <div className="credential-grid">{credentials.slice(0, 1).map(([name,type,account,status,rotated]) => <div className="credential-card muted-card" key={name}><div className="credential-icon">AWS</div><div><strong>Example: {name}</strong><span>{type} · account {account}</span><small>Connect credentials to replace this example</small></div><em className="healthy">{status}</em><button className="tiny-btn">•••</button></div>)}</div>}</div></details>
+    <details className="admin-card admin-fold" open><summary><div><strong>EKS discovery</strong><span>Find EKS clusters and their network with saved credentials, a mounted profile or temporary keys</span></div><b>{clusters.length ? `${clusters.length} clusters` : "Not connected"}</b></summary><div className="admin-card-body"><div className="vault-notice"><span>◆</span><div><strong>Discover without storing raw secret values</strong><p>Access keys are used only for the discovery request. Cluster details and the assigned role are saved persistently.</p></div>{canCredentials && <button className="primary" onClick={onCredential}>{clusters.length ? "Refresh discovery" : "+ Connect & discover"}</button>}</div>{clusters.length ? <div className="discovered-clusters">{clusters.map((item) => { const linked = connections.find((connection) => connection.clusterName === item.name && connection.region === item.region); return <div className="discovered-cluster with-action" key={`${item.region}:${item.name}`}><div className="credential-icon">EKS</div><div><strong>{item.name}</strong><span>{item.region} · Kubernetes {item.version} · {item.vpc.VpcId} · {item.endpointPublicAccess ? "public" : "private"} endpoint</span><small title={item.assignedRoleArn}>Role: {item.assignedRoleName}</small></div><em className="healthy">{item.status}</em>{linked ? <span className="linked-context" title="Kubeconfig context">⎈ {linked.context}</span> : canConnections ? <button className="secondary" onClick={() => onConnection({ clusterName: item.name, region: item.region })}>Get kubeconfig</button> : <span />}</div>; })}</div> : <div className="credential-grid">{credentials.slice(0, 1).map(([name,type,account,status,rotated]) => <div className="credential-card muted-card" key={name}><div className="credential-icon">AWS</div><div><strong>Example: {name}</strong><span>{type} · account {account}</span><small>Connect credentials to replace this example</small></div><em className="healthy">{status}</em><button className="tiny-btn">•••</button></div>)}</div>}</div></details>
+    <CredentialsPanel credsets={credsets} canManage={canCredentials} onAdd={() => onCredset(null)} onUpdate={onCredset} onCheck={onCheckCredset} onDelete={onDeleteCredset} />
     <ConnectionsPanel connections={connections} results={testResults} canManage={canConnections} onAdd={() => onConnection({})} onEdit={(item) => onConnection({ existing: item })} onRemove={onRemove} onTest={onTest} />
     <details className="admin-card admin-fold"><summary><div><strong>Storage & persistence</strong><span>Application state, terminal homes, kubeconfigs, backups, and retention</span></div><b>All systems healthy</b></summary><div className="admin-card-body"><div className="storage-grid"><StorageRow name="Workspace database" detail="Users, roles, saved views, and audit metadata" value="48 MB" status="Encrypted"/><StorageRow name="Terminal home volumes" detail="Shell profiles, history, and user workspace files" value="1.8 GB" status="Persistent"/><StorageRow name="Kubeconfig references" detail="Read-only mounts and encrypted connection metadata" value="8 files" status="Protected"/><StorageRow name="Audit archive" detail="Immutable activity records · 90-day retention" value="612 MB" status="Backed up"/></div><div className="storage-foot"><span>Last backup completed today at 03:20 · next scheduled in 15 hours</span><button className="secondary" onClick={() => notify("Storage integrity check queued")}>Run integrity check</button></div></div></details>
   </div>{inviteOpen && <InviteModal access={access} close={() => setInviteOpen(false)} done={(message) => { setInviteOpen(false); notify(message); }} />}</main>;
@@ -788,6 +905,74 @@ export AWS_SESSION_TOKEN="…"
 
 — or a credentials block (aws_access_key_id = …), or JSON from aws sts assume-role`;
 
+/** "3h 12m" between now and an ISO time (either direction). */
+function span(iso: string) {
+  const minutes = Math.round(Math.abs(Date.now() - new Date(iso).getTime()) / 60000);
+  if (!iso || Number.isNaN(minutes)) return "";
+  if (minutes < 1) return "<1m";
+  if (minutes < 60) return `${minutes}m`;
+  const hours = Math.floor(minutes / 60);
+  return hours < 48 ? `${hours}h${minutes % 60 ? ` ${minutes % 60}m` : ""}` : `${Math.floor(hours / 24)}d`;
+}
+
+/** Status of a credential set, including expiry worked out on this device. */
+function credsetState(item: Credset): { label: string; tone: "ok" | "warn" | "bad" | "muted"; expiry: string } {
+  const left = item.expiresAt ? new Date(item.expiresAt).getTime() - Date.now() : NaN;
+  const approx = item.expiresEstimated ? "~" : "";
+  let expiry = "";
+  if (!Number.isNaN(left)) expiry = left > 0 ? `${approx}expires in ${span(item.expiresAt)}` : `${approx}expired ${span(item.expiresAt)} ago`;
+  if (item.status === "expired" || (!Number.isNaN(left) && left <= 0 && !item.expiresEstimated)) return { label: "expired", tone: "bad", expiry };
+  if (item.status === "invalid") return { label: "rejected", tone: "bad", expiry };
+  if (item.status === "error") return { label: "check failed", tone: "warn", expiry };
+  if (!Number.isNaN(left) && left <= 15 * 60000) return { label: left > 0 ? "expiring soon" : "may have expired", tone: "warn", expiry };
+  return { label: item.status === "ok" ? "working" : "not checked", tone: item.status === "ok" ? "ok" : "muted", expiry };
+}
+
+function credsetLabel(item: Credset) {
+  const state = credsetState(item);
+  return `${item.name} — ${state.label}${state.expiry ? `, ${state.expiry}` : ""}`;
+}
+
+const VALID_FOR = [["0", "Unknown"], ["60", "1 hour"], ["240", "4 hours"], ["480", "8 hours"], ["720", "12 hours"]] as const;
+
+function ValidForField() {
+  const [value, setValue] = useState(() => { try { return window.localStorage.getItem("kubeman-valid-for") ?? "60"; } catch { return "60"; } });
+  return <Field label="Valid for (temporary credentials)"><select name="validFor" value={value} onChange={(event) => { setValue(event.target.value); try { window.localStorage.setItem("kubeman-valid-for", event.target.value); } catch { /* Storage unavailable. */ } }}>{VALID_FOR.map(([minutes, label]) => <option key={minutes} value={minutes}>{label}</option>)}</select><small className="field-hint">AWS does not report how long temporary keys last. Pasted JSON with <code>Expiration</code> (from <code>sts assume-role</code> or <code>configure export-credentials</code>) gives the exact time; otherwise this sets an estimate — SSO sessions default to 1 hour.</small></Field>;
+}
+
+function CredsetSummary({ credset }: { credset?: Credset }) {
+  if (!credset) return null;
+  const state = credsetState(credset);
+  return <div className={`credset-summary ${state.tone}`}><b>{state.label}</b><span>{iamLabel(credset.identityArn)} · {credset.accountId} · key …{credset.accessKeyTail}{state.expiry ? ` · ${state.expiry}` : ""} · pasted {span(credset.updatedAt)} ago</span></div>;
+}
+
+function CredsetModal({ existing, close, saved }: { existing: Credset | null; close: () => void; saved: (result: { credential: Credset; refreshed: string[] }) => Promise<void> }) {
+  const { busy, error, run } = useSubmit(async (body: Record<string, unknown>) => saved(await api<{ credential: Credset; refreshed: string[] }>("/_km/aws/credentials", { method: "POST", body })));
+  function handleSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const form = new FormData(event.currentTarget);
+    run({ id: existing?.id ?? "", name: String(form.get("name") ?? existing?.name ?? "").trim(), credentials: String(form.get("credentials") ?? ""), validForMinutes: Number(form.get("validFor")) || 0 });
+  }
+  return <ModalShell title={existing ? `Paste new credentials for “${existing.name}”` : "Add AWS credentials"} description={existing ? `Replaces the keys everywhere they are used${existing.usedBy.length ? ` (${existing.usedBy.join(", ")})` : ""}; tunnels reconnect at once.` : "Saved under a name and picked by connections, SSM tunnels and discovery."} busy={busy} busyLabel="Checking with AWS…" submitLabel={existing ? "Replace credentials" : "Save credentials"} error={error} close={close} onSubmit={handleSubmit}>
+    {existing ? <CredsetSummary credset={existing} /> : <Field label="Name"><input name="name" required placeholder="e.g. prod-admin (SSO)" autoComplete="off" /></Field>}
+    <Field label="Paste AWS credentials"><textarea name="credentials" rows={6} required placeholder={CREDENTIALS_PLACEHOLDER} spellCheck={false} autoComplete="off" className="mono" autoFocus={Boolean(existing)} /></Field>
+    <ValidForField />
+  </ModalShell>;
+}
+
+function CredentialsPanel({ credsets, canManage, onAdd, onUpdate, onCheck, onDelete }: { credsets: Credset[]; canManage: boolean; onAdd: () => void; onUpdate: (item: Credset) => void; onCheck: (item: Credset) => void; onDelete: (item: Credset) => void }) {
+  const failing = credsets.filter((item) => credsetState(item).tone === "bad").length;
+  return <details className="admin-card admin-fold" open><summary><div><strong>AWS credentials</strong><span>Named sets of AWS keys, shared by cluster connections, SSM tunnels and discovery</span></div><b className={failing ? "bad" : ""}>{failing ? `${failing} need new keys` : credsets.length ? `${credsets.length} saved` : "None yet"}</b></summary><div className="admin-card-body">
+    <div className="vault-notice"><span>⚿</span><div><strong>Paste temporary keys once</strong><p>When they expire, paste new ones here: every connection and tunnel using them picks them up immediately. Keys are kept in KubeMan&apos;s private volume and never shown again.</p></div>{canManage && <button className="primary" onClick={onAdd}>+ Add credentials</button>}</div>
+    {credsets.length ? <div className="connection-list">{credsets.map((item) => { const state = credsetState(item); return <div className="connection-row credset-row" key={item.id}>
+      <div className="credential-icon">IAM</div>
+      <div><strong>{item.name}</strong><span title={item.identityArn}>{iamLabel(item.identityArn)} · account {item.accountId} · key …{item.accessKeyTail}{item.temporary ? " · temporary" : ""}</span><small>Pasted {span(item.updatedAt)} ago{item.usedBy.length ? ` · used by ${item.usedBy.join(", ")}` : " · not used yet"}</small></div>
+      <div className="connection-route"><span className={`tunnel-badge ${state.tone === "ok" ? "connected" : state.tone === "bad" ? "down" : state.tone === "warn" ? "" : "direct"}`}><i />{state.label}</span>{state.expiry && <small>{state.expiry}</small>}{item.message && state.tone !== "ok" && <small className="tunnel-error" title={item.message}>{item.message}</small>}</div>
+      <div className="connection-actions">{canManage && <button className={state.tone === "bad" || state.tone === "warn" ? "primary" : "secondary"} onClick={() => onUpdate(item)}>Paste new</button>}<button className="secondary" onClick={() => onCheck(item)}>Check</button>{canManage && <button className="secondary danger" onClick={() => onDelete(item)}>Delete</button>}</div>
+    </div>; })}</div> : <div className="connection-empty">No saved credentials yet. Add some here, or choose “New credentials” when you get a kubeconfig.</div>}
+  </div></details>;
+}
+
 function ModalShell({ title, description, busy, busyLabel, submitLabel, error, close, onSubmit, formRef, children }: { title: string; description: string; busy: boolean; busyLabel: string; submitLabel: string; error: string; close: () => void; onSubmit: (event: FormEvent<HTMLFormElement>) => void; formRef?: RefObject<HTMLFormElement | null>; children: React.ReactNode }) {
   return <div className="modal-backdrop" onMouseDown={(event) => event.target === event.currentTarget && !busy && close()}><form ref={formRef} className="modal modal-wide" role="dialog" aria-modal="true" aria-label={title} onSubmit={onSubmit}><div className="modal-head"><div><h2>{title}</h2><p>{description}</p></div><button type="button" className="close" onClick={close} aria-label="Close">×</button></div><div className="modal-body modal-scroll">{children}{error && <div className="modal-error" role="alert">{error}</div>}</div><div className="modal-foot"><button type="button" className="secondary" onClick={close} disabled={busy}>Cancel</button><button type="submit" className="primary" disabled={busy}>{busy ? busyLabel : submitLabel}</button></div></form></div>;
 }
@@ -802,25 +987,30 @@ function useSubmit<T>(submit: (input: T) => Promise<void>) {
   return { busy, error, setError, run };
 }
 
-function DiscoveryModal({ close, submit }: { close: () => void; submit: (input: AwsCredentialInput) => Promise<void> }) {
+function DiscoveryModal({ credsets, close, submit }: { credsets: Credset[]; close: () => void; submit: (input: AwsCredentialInput) => Promise<void> }) {
   const { busy, error, run } = useSubmit(submit);
+  const [credentialId, setCredentialId] = useState("");
   function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const form = new FormData(event.currentTarget);
-    run({ profile: String(form.get("profile") ?? ""), region: String(form.get("region") ?? "us-east-1"), roleArn: String(form.get("roleArn") ?? ""), credentials: String(form.get("credentials") ?? "") });
+    run({ profile: String(form.get("profile") ?? ""), region: String(form.get("region") ?? "us-east-1"), roleArn: String(form.get("roleArn") ?? ""), credentials: credentialId ? "" : String(form.get("credentials") ?? ""), credentialId });
   }
   return <ModalShell title="Connect AWS & discover clusters" description="Validate AWS access, discover EKS clusters, and save their infrastructure and assigned role." busy={busy} busyLabel="Discovering AWS…" submitLabel="Connect & discover clusters" error={error} close={close} onSubmit={handleSubmit}>
     <div className="discovery-note"><strong>Use a mounted profile or paste temporary credentials</strong><span>Leave credentials empty to use the profile. Pasted keys are used only for this discovery and are not saved. To use a cluster with kubectl, choose <b>Get kubeconfig</b> on it afterwards.</span></div>
     <div className="field-grid"><Field label="Mounted AWS profile"><input name="profile" defaultValue="default" placeholder="default" autoComplete="off"/></Field><Field label="Region"><input name="region" defaultValue="us-east-1" placeholder="us-east-1 or all" autoComplete="off"/></Field></div>
     <Field label="Assume role ARN (optional)"><input name="roleArn" placeholder="arn:aws:iam::123456789012:role/KubeMan" autoComplete="off"/></Field>
-    <Field label="Credentials (optional)"><textarea name="credentials" rows={5} placeholder={CREDENTIALS_PLACEHOLDER} spellCheck={false} autoComplete="off" className="mono"/></Field>
+    {credsets.length > 0 && <Field label="Saved credentials (optional)"><select value={credentialId} onChange={(event) => setCredentialId(event.target.value)}><option value="">— profile above, or paste below —</option>{credsets.map((item) => <option key={item.id} value={item.id}>{credsetLabel(item)}</option>)}</select></Field>}
+    {!credentialId && <Field label="Credentials (optional)"><textarea name="credentials" rows={5} placeholder={CREDENTIALS_PLACEHOLDER} spellCheck={false} autoComplete="off" className="mono"/></Field>}
   </ModalShell>;
 }
 
-function ConnectionModal({ draft, clusters, close, submit }: { draft: ConnectionDraft; clusters: AwsCluster[]; close: () => void; submit: (input: ConnectionInput) => Promise<void> }) {
+function ConnectionModal({ draft, clusters, credsets, close, submit }: { draft: ConnectionDraft; clusters: AwsCluster[]; credsets: Credset[]; close: () => void; submit: (input: ConnectionInput & { newCredentials?: { name: string; credentials: string; validForMinutes: number } }) => Promise<void> }) {
   const existing = draft.existing;
   const { busy, error, run } = useSubmit(submit);
-  const [auth, setAuth] = useState<"profile" | "keys">(existing?.auth ?? "profile");
+  // Identity: a saved credential set (default when any exist), a mounted profile, or
+  // (older connections only) keys pasted into this one connection.
+  const [auth, setAuth] = useState<"credentials" | "profile" | "keys">(existing?.auth ?? (credsets.length ? "credentials" : "profile"));
+  const [credentialId, setCredentialId] = useState(existing?.credentialId || credsets.find((item) => item.status === "ok")?.id || credsets[0]?.id || "new");
   const [mode, setMode] = useState<TunnelMode>(existing?.tunnel.mode ?? "none");
   const [clusterName, setClusterName] = useState(existing?.clusterName ?? draft.clusterName ?? "");
   const discovered = clusters.find((item) => item.name === clusterName);
@@ -838,9 +1028,13 @@ function ConnectionModal({ draft, clusters, close, submit }: { draft: Connection
   function identityFields() {
     const form = new FormData(formRef.current ?? undefined);
     const value = (name: string) => String(form.get(name) ?? "").trim();
+    const newSet = auth === "credentials" && credentialId === "new";
     return {
       clusterName: value("clusterName"), region: value("region"), context: existing?.context ?? value("context"),
-      profile: auth === "profile" ? value("profile") : "", credentials: auth === "keys" ? String(form.get("credentials") ?? "") : "",
+      profile: auth === "profile" ? value("profile") : "",
+      // A new set is saved on submit; until then its keys are used directly (listing instances).
+      credentials: auth === "keys" || newSet ? String(form.get("credentials") ?? "") : "",
+      credentialId: auth === "credentials" && !newSet ? credentialId : "",
       roleArn: value("roleArn"),
     };
   }
@@ -871,8 +1065,11 @@ function ConnectionModal({ draft, clusters, close, submit }: { draft: Connection
     event.preventDefault();
     const form = new FormData(event.currentTarget);
     const value = (name: string) => String(form.get(name) ?? "").trim();
+    const fields = identityFields();
+    const newSet = auth === "credentials" && credentialId === "new";
     run({
-      ...identityFields(),
+      ...fields,
+      newCredentials: newSet ? { name: value("credentialName"), credentials: fields.credentials, validForMinutes: Number(value("validFor")) || 0 } : undefined,
       tunnel: mode === "ssm" ? { mode, target: target.trim(), targetName: instanceList?.instances.find((item) => item.instanceId === target.trim())?.name ?? (target.trim() === existing?.tunnel.target ? targetName : "") }
         : mode === "ssh" ? { mode, host: value("host"), sshPort: value("sshPort"), user: value("sshUser"), privateKey: String(form.get("privateKey") ?? "") }
           : { mode },
@@ -882,10 +1079,18 @@ function ConnectionModal({ draft, clusters, close, submit }: { draft: Connection
     <div className="field-grid"><Field label="EKS cluster name"><input name="clusterName" required value={clusterName} onChange={(event) => setClusterName(event.target.value)} list="kubeman-discovered-clusters" placeholder="production" autoComplete="off" readOnly={Boolean(existing)}/><datalist id="kubeman-discovered-clusters">{clusters.map((item) => <option key={`${item.region}:${item.name}`} value={item.name}>{item.region}</option>)}</datalist></Field><Field label="Region"><input name="region" required key={discovered?.region ?? "region"} defaultValue={existing?.region ?? draft.region ?? discovered?.region ?? ""} placeholder="eu-central-1" autoComplete="off" readOnly={Boolean(existing)}/></Field></div>
     {!existing && <Field label="Context name (optional)"><input name="context" placeholder={clusterName || "defaults to the cluster name"} autoComplete="off"/></Field>}
     <fieldset className="choice-set"><legend>AWS identity for IAM authentication</legend>
-      <div className="segmented wide" role="radiogroup" aria-label="AWS identity">{([["profile", "Mounted profile"], ["keys", "Paste credentials"]] as const).map(([value, label]) => <button type="button" role="radio" aria-checked={auth === value} key={value} className={auth === value ? "active" : ""} onClick={() => setAuth(value)}>{label}</button>)}</div>
-      {auth === "profile"
-        ? <Field label="AWS profile"><input name="profile" defaultValue={existing?.profile || "default"} placeholder="default" autoComplete="off"/></Field>
-        : <Field label={existing?.auth === "keys" ? "Credentials (leave empty to keep the stored keys)" : "Credentials"}><textarea name="credentials" rows={6} required={existing?.auth !== "keys"} placeholder={CREDENTIALS_PLACEHOLDER} spellCheck={false} autoComplete="off" className="mono"/><small className="field-hint">Kept in KubeMan&apos;s private volume (owner-only file), because kubectl calls <code>aws eks get-token</code> with them on every token refresh. Temporary keys stop working when they expire — paste fresh ones here.</small></Field>}
+      <div className="segmented wide" role="radiogroup" aria-label="AWS identity">{([["credentials", "Saved credentials"], ["profile", "Mounted profile"], ...(existing?.auth === "keys" ? [["keys", "This connection only"] as const] : [])] as const).map(([value, label]) => <button type="button" role="radio" aria-checked={auth === value} key={value} className={auth === value ? "active" : ""} onClick={() => setAuth(value)}>{label}</button>)}</div>
+      {auth === "credentials" && <>
+        <Field label="Credentials"><select value={credentialId} onChange={(event) => setCredentialId(event.target.value)}>{credsets.map((item) => <option key={item.id} value={item.id}>{credsetLabel(item)}</option>)}<option value="new">＋ New credentials…</option></select></Field>
+        {credentialId === "new" ? <>
+          <Field label="Name"><input name="credentialName" required placeholder="e.g. prod-admin (SSO)" autoComplete="off" /></Field>
+          <Field label="Paste AWS credentials"><textarea name="credentials" rows={5} required placeholder={CREDENTIALS_PLACEHOLDER} spellCheck={false} autoComplete="off" className="mono"/></Field>
+          <ValidForField />
+          <small className="field-hint">Saved once under this name and shared by every connection and SSM tunnel that picks it. When they expire, paste new ones in one place (Administration → AWS credentials).</small>
+        </> : <CredsetSummary credset={credsets.find((item) => item.id === credentialId)} />}
+      </>}
+      {auth === "profile" && <Field label="AWS profile"><input name="profile" defaultValue={existing?.profile || "default"} placeholder="default" autoComplete="off"/></Field>}
+      {auth === "keys" && <Field label="Credentials (leave empty to keep the stored keys)"><textarea name="credentials" rows={5} placeholder={CREDENTIALS_PLACEHOLDER} spellCheck={false} autoComplete="off" className="mono"/><small className="field-hint">Older setup: keys stored for this connection only. Switch to saved credentials to refresh them in one place.</small></Field>}
       <Field label="Assume role ARN (optional)"><input name="roleArn" defaultValue={existing?.roleArn ?? ""} placeholder="arn:aws:iam::123456789012:role/EksAdmin" autoComplete="off"/></Field>
     </fieldset>
     <fieldset className="choice-set"><legend>Reach the API endpoint</legend>
@@ -929,7 +1134,7 @@ function ConnectionsPanel({ connections, results, canManage, onAdd, onEdit, onRe
     <div className="vault-notice"><span>⎈</span><div><strong>Used by the terminal and every kubectl call</strong><p>Each connection becomes a kubeconfig context named after it. Pick it in the cluster selector to switch the terminal.</p></div>{canManage && <button className="primary" onClick={onAdd}>+ Get kubeconfig</button>}</div>
     {connections.length ? <div className="connection-list">{connections.map((item) => <div className="connection-row" key={item.context}>
       <div className="credential-icon">K8s</div>
-      <div><strong>{item.context}</strong><span>{item.clusterName} · {item.region} · Kubernetes {item.version || "—"} · {item.endpointPublicAccess ? "public" : "private"} endpoint</span><small title={item.identityArn}>IAM: {item.auth === "keys" ? "pasted credentials" : `profile ${item.profile}`}{item.roleArn ? ` → ${iamLabel(item.roleArn)}` : ""}</small></div>
+      <div><strong>{item.context}</strong><span>{item.clusterName} · {item.region} · Kubernetes {item.version || "—"} · {item.endpointPublicAccess ? "public" : "private"} endpoint</span><small title={item.identityArn}>IAM: {item.auth === "credentials" ? <>saved credentials “{item.credentialName}”{item.credentialStatus && item.credentialStatus !== "ok" && item.credentialStatus !== "unknown" ? <em className="cred-flag"> {item.credentialStatus}</em> : null}</> : item.auth === "keys" ? "pasted credentials (this connection only)" : `profile ${item.profile}`}{item.roleArn ? ` → ${iamLabel(item.roleArn)}` : ""}</small></div>
       <div className="connection-route">{item.tunnel.mode === "none" ? <span className="tunnel-badge direct"><i />Direct</span> : <><TunnelBadge status={item.tunnelStatus} mode={item.tunnel.mode} /><small>{item.tunnel.mode === "ssm" ? (item.tunnel.targetName ? `📌 ${item.tunnel.targetName} · ${item.tunnel.target}` : item.tunnel.target) : `${item.tunnel.user}@${item.tunnel.host}${item.tunnel.sshPort && item.tunnel.sshPort !== 22 ? `:${item.tunnel.sshPort}` : ""}`}</small>{item.tunnelStatus?.message && item.tunnelStatus.state !== "up" && <small className="tunnel-error" title={item.tunnelStatus.message}>{item.tunnelStatus.message}</small>}</>}</div>
       <div className="connection-actions"><button className="secondary" onClick={() => onTest(item)} disabled={results[item.context]?.running}>{results[item.context]?.running ? "Testing…" : "Test"}</button>{canManage && <><button className="secondary" onClick={() => onEdit(item)}>Edit</button><button className="secondary danger" onClick={() => onRemove(item)}>Remove</button></>}</div>
       {results[item.context] && !results[item.context].running && <ol className="test-steps">{results[item.context].steps.map((entry) => <li key={entry.step} className={entry.ok ? "ok" : entry.required ? "fail" : "warn"}><b>{entry.ok ? "✓" : entry.required ? "✗" : "!"} {entry.step}</b><span>{entry.detail}</span></li>)}</ol>}

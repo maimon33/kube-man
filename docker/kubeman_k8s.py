@@ -32,8 +32,17 @@ _cache = {}
 _cache_lock = threading.Lock()
 
 
+TUNNELS = None  # Set by the service: the TunnelManager, to explain tunnel failures.
+_diagnosis = {}
+
+
 class ClusterError(ValueError):
-    """Reported to the console as a 400 with a readable message."""
+    """Reported to the console as a 400 with a readable message, plus `details`
+    (code, credentialId, …) so the console can offer the right fix."""
+
+    def __init__(self, message, **details):
+        super().__init__(message)
+        self.details = details
 
 
 def _connection(context):
@@ -56,18 +65,51 @@ def kubectl(context, *args, timeout=25):
     try:
         result = subprocess.run(command, capture_output=True, text=True, timeout=timeout, env=connections.base_env())
     except subprocess.TimeoutExpired:
-        raise ClusterError("Timed out waiting for the Kubernetes API") from None
+        raise _explain(context, "Timed out waiting for the Kubernetes API", timed_out=True) from None
     return result.returncode, result.stdout, result.stderr
+
+
+def _identity_problem(context):
+    """connections.diagnose_identity, remembered for 30 s (it calls STS)."""
+    hit = _diagnosis.get(context)
+    if hit and time.monotonic() - hit[0] < 30:
+        return hit[1]
+    result = connections.diagnose_identity(context)
+    _diagnosis[context] = (time.monotonic(), result)
+    return result
+
+
+def _explain(context, message, timed_out=False):
+    """Turn a kubectl failure into the cause a person can act on."""
+    record = next((item for item in connections.load_connections() if item["context"] == context), {})
+    mode = record.get("tunnel", {}).get("mode", "none")
+    tunnel = TUNNELS.status(context) if TUNNELS is not None and mode != "none" else None
+    auth_failed = any(marker in message for marker in ("Unauthorized", "(401)", "getting credentials", "exec: executable", "provide credentials"))
+    if auth_failed or connections.classify_aws_error(message) or (tunnel and tunnel.get("credentials")):
+        code, aws_message, credset = _identity_problem(context)
+        if code.startswith("credentials_"):
+            who = f"The saved AWS credentials “{credset['name']}”" if credset else "The AWS credentials for this cluster"
+            state = "have expired" if code == "credentials_expired" else "were rejected by AWS"
+            return ClusterError(f"{who} {state}. Paste fresh ones to continue.", code=code,
+                                credentialId=credset["id"] if credset else "", credentialName=credset["name"] if credset else "",
+                                awsMessage=aws_message)
+        if auth_failed:
+            return ClusterError("Signed in to AWS, but this cluster does not accept that identity (401). "
+                                "Give it an EKS access entry, or map it in aws-auth.", code="unauthorized")
+    if tunnel and tunnel.get("state") != "up":
+        detail = f": {tunnel['message']}" if tunnel.get("message") else ""
+        return ClusterError(f"The {mode.upper()} tunnel is {tunnel.get('state')}{detail}", code="tunnel_down")
+    if timed_out or "Client.Timeout" in message or "i/o timeout" in message:
+        return ClusterError(message if timed_out else f"No answer from the Kubernetes API: {message}", code="timeout")
+    if "connection refused" in message or "EOF" in message or "connection reset" in message:
+        hint = " The tunnel is up, so the bastion probably cannot reach the API endpoint on 443." if mode != "none" else ""
+        return ClusterError(f"Could not reach the Kubernetes API.{hint} {message}", code="unreachable")
+    return ClusterError(message, code="kubectl")
 
 
 def _error_line(stderr):
     lines = [line.strip() for line in stderr.splitlines() if line.strip()]
-    message = lines[-1] if lines else "kubectl failed"
-    if "Unauthorized" in message:
-        message += " — the IAM identity needs an EKS access entry (or an aws-auth mapping) on this cluster"
-    elif "connection refused" in message or "connect: " in message or "EOF" in message:
-        message += " — is the cluster's tunnel up? (Administration → Cluster connections)"
-    return message
+    return lines[-1] if lines else "kubectl failed"
 
 
 def _get_list(context, kinds, namespace):
@@ -83,7 +125,7 @@ def _get_list(context, kinds, namespace):
             items = []
     if code:
         if not items:
-            raise ClusterError(_error_line(err))
+            raise _explain(context, _error_line(err))
         warnings = [line.strip() for line in err.splitlines() if line.strip().lower().startswith("error")][:5]
     return items, warnings
 
