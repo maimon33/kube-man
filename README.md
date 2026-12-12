@@ -110,7 +110,13 @@ fresh token (about 15 minutes) on every run. Endpoint and CA only change if the
 cluster is recreated or its certificate rotated; **Re-read from AWS** picks that up.
 
 The IAM identity still needs access inside the cluster (an EKS access entry or an
-`aws-auth` mapping), and for SSM: `ssm:StartSession` on the instance and the
+`aws-auth` mapping). **Access** on a connection shows who it signs in as (an
+assumed-role session is mapped through its role), whether the cluster reads access
+entries or only `aws-auth`, and what is granted now. It can create the access entry
+and associate an EKS access policy (View by default), as the connection itself or as
+saved admin credentials (needs `eks:CreateAccessEntry` and
+`eks:AssociateAccessPolicy`), and it prints the `aws` commands and the `aws-auth`
+snippet for doing it by hand. Beyond that, and for SSM: `ssm:StartSession` on the instance and the
 `AWS-StartPortForwardingSessionToRemoteHost` document, an SSM agent on the
 instance, and a route from it to the endpoint on 443.
 

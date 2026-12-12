@@ -182,6 +182,14 @@ class Handler(BaseHTTPRequestHandler):
             return self.respond(200, connections.list_public(TUNNELS))
         if self.path == "/credentials":
             return self.respond(200, connections.list_credsets())
+        if self.path.startswith("/connections/access?"):
+            try:
+                context = (parse_qs(urlparse(self.path).query).get("context") or [""])[0]
+                return self.respond(200, connections.access_info(context))
+            except subprocess.TimeoutExpired:
+                return self.respond(400, {"error": "AWS did not respond in time"})
+            except ValueError as error:
+                return self.respond(400, {"error": str(error)})
         if self.path.startswith("/connections/kubeconfig?"):
             try:
                 context = (parse_qs(urlparse(self.path).query).get("context") or [""])[0]
@@ -217,6 +225,8 @@ class Handler(BaseHTTPRequestHandler):
             "/connections/test": lambda payload: connections.test_connection(str(payload.get("context", "")), TUNNELS),
             "/connections/instances": connections.list_instances,
             "/connections/refresh": lambda payload: connections.refresh(str(payload.get("context", "")), TUNNELS),
+            "/connections/grant": lambda payload: connections.grant_access(
+                str(payload.get("context", "")), str(payload.get("policy", "view")), str(payload.get("credentialId", ""))),
             # Saved AWS credential sets.
             "/credentials": lambda payload: connections.save_credset(payload, TUNNELS),
             "/credentials/check": lambda payload: connections.check_credset(str(payload.get("id", ""))),

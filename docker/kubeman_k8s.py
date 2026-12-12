@@ -94,8 +94,14 @@ def _explain(context, message, timed_out=False):
                                 credentialId=credset["id"] if credset else "", credentialName=credset["name"] if credset else "",
                                 awsMessage=aws_message)
         if auth_failed:
-            return ClusterError("Signed in to AWS, but this cluster does not accept that identity (401). "
-                                "Give it an EKS access entry, or map it in aws-auth.", code="unauthorized")
+            arn = record.get("identityArn", "")
+            who = f" ({arn.split(':', 5)[-1]})" if arn else ""
+            return ClusterError(f"Signed in to AWS{who}, but the cluster does not map this identity: it has no EKS "
+                                "access entry and no aws-auth entry (401).", code="unauthorized", identityArn=arn)
+    if "Forbidden" in message or "is forbidden" in message or "cannot list resource" in message:
+        return ClusterError("Signed in, but this identity may not read these objects. Give it an access policy "
+                            f"(for example AmazonEKSViewPolicy, cluster-wide). {message}", code="forbidden",
+                            identityArn=record.get("identityArn", ""))
     if tunnel and tunnel.get("state") != "up":
         detail = f": {tunnel['message']}" if tunnel.get("message") else ""
         return ClusterError(f"The {mode.upper()} tunnel is {tunnel.get('state')}{detail}", code="tunnel_down")

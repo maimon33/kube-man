@@ -28,6 +28,7 @@ import ipaddress
 import json
 import os
 import re
+import shlex
 import socket
 import subprocess
 import threading
@@ -602,6 +603,7 @@ def describe(record, env):
         "endpointPublicAccess": bool(vpc.get("endpointPublicAccess")),
         "endpointPrivateAccess": bool(vpc.get("endpointPrivateAccess")),
         "identityArn": identity.get("Arn", ""), "accountId": identity.get("Account", ""),
+        "authenticationMode": (cluster.get("accessConfig") or {}).get("authenticationMode", "CONFIG_MAP"),
     }
 
 
@@ -887,6 +889,135 @@ def refresh(context, tunnels=None):
         return {"connection": public_record(record, tunnels), "changed": changed}
 
 
+# ------------------------------------------------- access inside the cluster ---
+
+EKS_ACCESS_POLICIES = {
+    "view": ("AmazonEKSViewPolicy", "Read most objects (not Secrets), cluster-wide"),
+    "edit": ("AmazonEKSEditPolicy", "Read and change most objects in namespaces"),
+    "admin": ("AmazonEKSAdminPolicy", "Namespace admin, incl. RBAC inside namespaces"),
+    "cluster-admin": ("AmazonEKSClusterAdminPolicy", "Full cluster admin (system:masters equivalent)"),
+}
+
+
+def policy_arn(key, partition="aws"):
+    return f"arn:{partition}:eks::aws:cluster-access-policy/{EKS_ACCESS_POLICIES[key][0]}"
+
+
+def principal_arns(caller_arn, env=None):
+    """(access-entry ARN, aws-auth ARN) for the identity STS reports. A session
+    of an assumed role (SSO included) is granted through its role: access
+    entries want the role's full ARN (with its path), aws-auth wants it without."""
+    match = re.match(r"^arn:(aws[\w-]*):sts::(\d+):assumed-role/([^/]+)/", caller_arn or "")
+    if not match:
+        return caller_arn, re.sub(r":(user|role)/.*/([^/]+)$", r":\1/\2", caller_arn or "")
+    partition, account, name = match.groups()
+    plain = f"arn:{partition}:iam::{account}:role/{name}"
+    full = plain
+    if env is not None:
+        try:
+            full = aws(env, "iam", "get-role", "--role-name", name, timeout=20).get("Role", {}).get("Arn") or plain
+        except Exception:
+            # Without iam:GetRole the path is unknown; SSO roles always live under this one.
+            if name.startswith("AWSReservedSSO_"):
+                full = f"arn:{partition}:iam::{account}:role/aws-reserved/sso.amazonaws.com/{name}"
+    return full, plain
+
+
+def _connection(context):
+    record = next((item for item in load_connections() if item["context"] == context), None)
+    if not record:
+        raise ConnectionError_("No such connection")
+    return record
+
+
+def access_info(context):
+    """Who this connection signs in as, how the cluster maps IAM identities
+    (access entries and/or aws-auth), what is granted now, and the commands
+    that grant access."""
+    record = _connection(context)
+    env = identity_env(record, session_name="kubeman-access")
+    caller = aws(env, "sts", "get-caller-identity").get("Arn", "")
+    entry_arn, map_arn = principal_arns(caller, env)
+    mode, notes = record.get("authenticationMode") or "", []
+    try:
+        cluster = aws(env, "eks", "describe-cluster", "--name", record["clusterName"]).get("cluster", {})
+        mode = (cluster.get("accessConfig") or {}).get("authenticationMode", "CONFIG_MAP")
+    except ConnectionError_ as error:
+        notes.append(f"Could not read the cluster's authentication mode: {error}")
+    has_entry, policies = None, []
+    if mode != "CONFIG_MAP":
+        try:
+            entries = aws(env, "eks", "list-access-entries", "--cluster-name", record["clusterName"]).get("accessEntries", [])
+            has_entry = entry_arn in entries
+            if has_entry:
+                listed = aws(env, "eks", "list-associated-access-policies", "--cluster-name", record["clusterName"],
+                             "--principal-arn", entry_arn).get("associatedAccessPolicies", [])
+                policies = [{"policy": item.get("policyArn", "").rsplit("/", 1)[-1],
+                             "scope": (item.get("accessScope") or {}).get("type", ""),
+                             "namespaces": (item.get("accessScope") or {}).get("namespaces", [])} for item in listed]
+        except ConnectionError_ as error:
+            notes.append(f"This identity cannot list access entries ({error}); that is fine if someone else grants access.")
+    partition = entry_arn.split(":")[1] if entry_arn.startswith("arn:") else "aws"
+    base = ["aws", "eks", "--region", record["region"]]
+    cluster_arg = ["--cluster-name", record["clusterName"]]
+    commands = []
+    if mode == "CONFIG_MAP":
+        commands.append(" ".join(shlex.quote(part) for part in [*base, "update-cluster-config", "--name", record["clusterName"],
+                                                                 "--access-config", "authenticationMode=API_AND_CONFIG_MAP"]))
+    commands.append(" ".join(shlex.quote(part) for part in [*base, "create-access-entry", *cluster_arg, "--principal-arn", entry_arn]))
+    commands.append(" ".join(shlex.quote(part) for part in [*base, "associate-access-policy", *cluster_arg, "--principal-arn", entry_arn,
+                                                             "--policy-arn", policy_arn("view", partition), "--access-scope", "type=cluster"]))
+    kind = "mapUsers" if ":user/" in map_arn else "mapRoles"
+    key = "userarn" if kind == "mapUsers" else "rolearn"
+    aws_auth = (f"# kubectl edit configmap aws-auth -n kube-system  → under data.{kind}:\n"
+                f"- {key}: {map_arn}\n  username: kubeman\n  groups:\n    - kubeman-viewers\n"
+                f"# then bind the group, e.g.:\n"
+                f"kubectl create clusterrolebinding kubeman-viewers --clusterrole=view --group=kubeman-viewers")
+    return {
+        "context": context, "clusterName": record["clusterName"], "region": record["region"],
+        "callerArn": caller, "principalArn": entry_arn, "awsAuthArn": map_arn,
+        "authenticationMode": mode, "accessEntry": has_entry, "policies": policies, "notes": notes,
+        "commands": commands, "awsAuth": aws_auth,
+        "policyOptions": [{"key": key, "name": name, "description": text} for key, (name, text) in EKS_ACCESS_POLICIES.items()],
+    }
+
+
+def grant_access(context, policy="view", credential_id=""):
+    """Give this connection's identity an EKS access entry and an access policy.
+    The AWS calls are made as the chosen saved credentials, or as the
+    connection itself; either needs eks:CreateAccessEntry and
+    eks:AssociateAccessPolicy (IAM permissions, not Kubernetes ones)."""
+    if policy not in EKS_ACCESS_POLICIES:
+        raise ConnectionError_("Pick one of: " + ", ".join(EKS_ACCESS_POLICIES))
+    record = _connection(context)
+    info = access_info(context)
+    if info["authenticationMode"] == "CONFIG_MAP":
+        raise ConnectionError_("This cluster only reads aws-auth (authentication mode CONFIG_MAP), so access entries "
+                               "have no effect. Switch it to API_AND_CONFIG_MAP (one-way; aws-auth keeps working) "
+                               "or add the aws-auth mapping shown below.")
+    if credential_id:
+        if not get_credset(credential_id):
+            raise ConnectionError_("Those saved credentials no longer exist")
+        env = _credset_env(credential_id, record["region"])
+    else:
+        env = identity_env(record, session_name="kubeman-grant")
+    principal = info["principalArn"]
+    partition = principal.split(":")[1] if principal.startswith("arn:") else "aws"
+    created = True
+    try:
+        aws(env, "eks", "create-access-entry", "--cluster-name", record["clusterName"], "--principal-arn", principal)
+    except ConnectionError_ as error:
+        if "ResourceInUse" not in str(error) and "already in use" not in str(error):
+            raise ConnectionError_(f"Creating the access entry failed: {error}")
+        created = False
+    try:
+        aws(env, "eks", "associate-access-policy", "--cluster-name", record["clusterName"], "--principal-arn", principal,
+            "--policy-arn", policy_arn(policy, partition), "--access-scope", "type=cluster")
+    except ConnectionError_ as error:
+        raise ConnectionError_(f"Associating {EKS_ACCESS_POLICIES[policy][0]} failed: {error}")
+    return {"principalArn": principal, "policy": EKS_ACCESS_POLICIES[policy][0], "createdEntry": created}
+
+
 def write_kubeconfig(items):
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     temp = KUBECONFIG_FILE.with_name(KUBECONFIG_FILE.name + ".tmp")
@@ -970,7 +1101,7 @@ def test_connection(context, tunnels=None, timeout=20):
     if code:
         error = _last_line(err, "kubectl failed")
         if "Unauthorized" in error or "(401)" in error:
-            error += " — the IAM identity needs an EKS access entry (or an aws-auth mapping) on this cluster"
+            error += " — signed in to AWS, but the cluster does not map this IAM identity (no EKS access entry or aws-auth entry). Use Access to grant it"
         step("Authentication", False, error)
         return _test_result(steps)
     try:
@@ -983,7 +1114,7 @@ def test_connection(context, tunnels=None, timeout=20):
     if answer == "yes":
         step("Permissions", True, "Can list pods in all namespaces", required=False)
     elif answer == "no":
-        step("Permissions", False, "Signed in, but may not list pods in all namespaces; the tiles will show what this identity can see", required=False)
+        step("Permissions", False, "Signed in, but may not list pods in all namespaces; the tiles will show what this identity can see. Use Access to grant a cluster-wide view policy", required=False)
     else:
         step("Permissions", False, f"Could not check permissions: {_last_line(err, 'unknown')}", required=False)
     return _test_result(steps, version)

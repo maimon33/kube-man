@@ -58,10 +58,10 @@
 	# because they carry AWS keys / SSH keys, credentials:manage too.
 	# Anything else is refused before auth or proxy.
 	handle /_km/aws/connections* {
-		@read expression `{method} == "GET" && ({path} == "/_km/aws/connections" || {path} == "/_km/aws/connections/kubeconfig")`
+		@read expression `{method} == "GET" && ({path} == "/_km/aws/connections" || {path} == "/_km/aws/connections/kubeconfig" || {path} == "/_km/aws/connections/access")`
 		@test expression `{method} == "POST" && {path} == "/_km/aws/connections/test"`
-		@write expression `{method} == "POST" && ({path} == "/_km/aws/connections" || {path} == "/_km/aws/connections/delete" || {path} == "/_km/aws/connections/instances" || {path} == "/_km/aws/connections/refresh")`
-		@other expression `!(({method} == "GET" && ({path} == "/_km/aws/connections" || {path} == "/_km/aws/connections/kubeconfig")) || ({method} == "POST" && ({path} == "/_km/aws/connections" || {path} == "/_km/aws/connections/test" || {path} == "/_km/aws/connections/delete" || {path} == "/_km/aws/connections/instances" || {path} == "/_km/aws/connections/refresh")))`
+		@write expression `{method} == "POST" && ({path} == "/_km/aws/connections" || {path} == "/_km/aws/connections/delete" || {path} == "/_km/aws/connections/instances" || {path} == "/_km/aws/connections/refresh" || {path} == "/_km/aws/connections/grant")`
+		@other expression `!(({method} == "GET" && ({path} == "/_km/aws/connections" || {path} == "/_km/aws/connections/kubeconfig" || {path} == "/_km/aws/connections/access")) || ({method} == "POST" && ({path} == "/_km/aws/connections" || {path} == "/_km/aws/connections/test" || {path} == "/_km/aws/connections/delete" || {path} == "/_km/aws/connections/instances" || {path} == "/_km/aws/connections/refresh" || {path} == "/_km/aws/connections/grant")))`
 		route {
 			respond @other "Not found" 404
 			forward_auth @read kubeman-bootstrap:7683 {

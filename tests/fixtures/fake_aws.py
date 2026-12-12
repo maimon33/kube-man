@@ -131,7 +131,35 @@ def main():
             "certificateAuthority": {"data": os.environ.get("FAKE_EKS_CA", "Q0FEQVRB")},
             "status": "ACTIVE", "version": "1.31",
             "resourcesVpcConfig": {"endpointPublicAccess": False, "endpointPrivateAccess": True, "vpcId": "vpc-cluster"},
+            "accessConfig": {"authenticationMode": os.environ.get("FAKE_EKS_AUTH_MODE", "API_AND_CONFIG_MAP")},
         }}))
+    elif command in ("eks list-access-entries", "eks create-access-entry", "eks associate-access-policy", "eks list-associated-access-policies"):
+        state_file = os.environ.get("FAKE_EKS_ACCESS_FILE")
+        state = json.load(open(state_file)) if state_file and os.path.exists(state_file) else {"entries": {}}
+        principal = option(args, "--principal-arn")
+        if command == "eks list-access-entries":
+            print(json.dumps({"accessEntries": sorted(state["entries"])}))
+        elif command == "eks list-associated-access-policies":
+            print(json.dumps({"associatedAccessPolicies": state["entries"].get(principal, [])}))
+        else:
+            if os.environ.get("FAKE_EKS_ACCESS_DENIED") and identity == os.environ["FAKE_EKS_ACCESS_DENIED"]:
+                print(f"\nAn error occurred (AccessDeniedException) when calling the CreateAccessEntry operation: not authorized", file=sys.stderr)
+                sys.exit(254)
+            if command == "eks create-access-entry":
+                if principal in state["entries"]:
+                    print("\nAn error occurred (ResourceInUseException) when calling the CreateAccessEntry operation: The specified access entry resource is already in use on this cluster.", file=sys.stderr)
+                    sys.exit(254)
+                state["entries"][principal] = []
+            else:
+                state["entries"].setdefault(principal, []).append(
+                    {"policyArn": option(args, "--policy-arn"), "accessScope": {"type": option(args, "--access-scope").split("=")[1]}})
+            json.dump(state, open(state_file, "w"))
+            print("{}")
+    elif command == "iam get-role":
+        name = option(args, "--role-name")
+        if os.environ.get("FAKE_IAM_DENIED"):
+            fail("User is not authorized to perform: iam:GetRole")
+        print(json.dumps({"Role": {"Arn": f"arn:aws:iam::123456789012:role/team/{name}", "RoleName": name}}))
     elif command == "eks get-token":
         cluster = option(args, "--cluster-name")
         role = option(args, "--role-arn", "")

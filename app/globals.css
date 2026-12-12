@@ -651,3 +651,12 @@ body.is-resizing iframe { pointer-events: none; }
 .kubeconfig-facts code { font-size: 9.5px; color: var(--ink); background: #eef2ee; padding: 1px 4px; border-radius: 4px; }
 .kubeconfig-yaml { margin: 0; max-height: 340px; overflow: auto; padding: 12px; border-radius: 8px; background: var(--terminal); color: #dce8df; font-size: 10px; line-height: 1.5; white-space: pre; }
 @media (max-width: 760px) { .kubeconfig-facts li { grid-template-columns: 1fr; gap: 2px; font-size: 13px; } .kubeconfig-yaml { font-size: 11px; max-height: 45dvh; } }
+.access-grant, .access-manual { display: grid; gap: 8px; margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line); }
+.access-grant h3, .access-manual h3 { margin: 0; font-size: 11px; }
+.access-grant label { display: grid; gap: 4px; font-size: 10px; color: #4d5a51; }
+.access-grant select { width: 100%; }
+.access-grant .primary, .access-manual .secondary { justify-self: start; }
+.access-manual .kubeconfig-yaml { max-height: 180px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.field-note code { font-family: var(--font-geist-mono), monospace; font-size: 9.5px; }
+.field-note { margin: 0; font-size: 10px; line-height: 1.45; color: var(--muted); }
+@media (max-width: 760px) { .field-note, .access-grant label { font-size: 13px; } .access-grant h3, .access-manual h3 { font-size: 14px; } }

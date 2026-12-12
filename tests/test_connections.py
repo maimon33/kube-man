@@ -294,6 +294,60 @@ class InstancesTest(ConnectionTestCase):
         self.assertEqual(len(result["instances"]), 4)
 
 
+class ClusterAccessTest(ConnectionTestCase):
+    def setUp(self):
+        super().setUp()
+        os.environ["FAKE_EKS_ACCESS_FILE"] = str(Path(self.tmp.name) / "access.json")
+        self.km.upsert({"clusterName": "prod", "region": "eu-central-1", "profile": "ops"})
+
+    def tearDown(self):
+        for name in ("FAKE_EKS_ACCESS_FILE", "FAKE_EKS_AUTH_MODE", "FAKE_EKS_ACCESS_DENIED", "FAKE_IAM_DENIED"):
+            os.environ.pop(name, None)
+        super().tearDown()
+
+    def test_principal_for_assumed_roles_users_and_sso(self):
+        os.environ["FAKE_IAM_DENIED"] = "1"
+        self.assertEqual(self.km.principal_arns("arn:aws:iam::1:user/ci/deployer"),
+                         ("arn:aws:iam::1:user/ci/deployer", "arn:aws:iam::1:user/deployer"))
+        self.assertEqual(self.km.principal_arns("arn:aws:sts::1:assumed-role/Ops/me@x.com"),
+                         ("arn:aws:iam::1:role/Ops", "arn:aws:iam::1:role/Ops"))
+        env = self.km.identity_env(self.km.load_connections()[0])
+        self.assertEqual(self.km.principal_arns("arn:aws:sts::1:assumed-role/AWSReservedSSO_Admin_ab12/me", env)[0],
+                         "arn:aws:iam::1:role/aws-reserved/sso.amazonaws.com/AWSReservedSSO_Admin_ab12")
+        os.environ.pop("FAKE_IAM_DENIED")
+        env = self.km.identity_env(self.km.load_connections()[0])
+        self.assertEqual(self.km.principal_arns("arn:aws:sts::1:assumed-role/Ops/me", env),
+                         ("arn:aws:iam::123456789012:role/team/Ops", "arn:aws:iam::1:role/Ops"))
+
+    def test_info_then_grant_then_grant_again(self):
+        info = self.km.access_info("prod")
+        self.assertEqual(info["authenticationMode"], "API_AND_CONFIG_MAP")
+        self.assertIs(info["accessEntry"], False)
+        self.assertEqual(info["principalArn"], "arn:aws:iam::123456789012:user/profile")
+        self.assertIn("create-access-entry --cluster-name prod --principal-arn arn:aws:iam::123456789012:user/profile", info["commands"][0])
+        self.assertIn("mapUsers", info["awsAuth"])
+        result = self.km.grant_access("prod", "view")
+        self.assertEqual(result, {"principalArn": "arn:aws:iam::123456789012:user/profile", "policy": "AmazonEKSViewPolicy", "createdEntry": True})
+        info = self.km.access_info("prod")
+        self.assertIs(info["accessEntry"], True)
+        self.assertEqual(info["policies"], [{"policy": "AmazonEKSViewPolicy", "scope": "cluster", "namespaces": []}])
+        self.assertFalse(self.km.grant_access("prod", "cluster-admin")["createdEntry"])  # entry exists: only the policy is added
+
+    def test_config_map_only_cluster_and_denied_grant(self):
+        os.environ["FAKE_EKS_AUTH_MODE"] = "CONFIG_MAP"
+        info = self.km.access_info("prod")
+        self.assertIsNone(info["accessEntry"])
+        self.assertIn("authenticationMode=API_AND_CONFIG_MAP", info["commands"][0])
+        with self.assertRaisesRegex(ValueError, "only reads aws-auth"):
+            self.km.grant_access("prod")
+        os.environ.pop("FAKE_EKS_AUTH_MODE")
+        os.environ["FAKE_EKS_ACCESS_DENIED"] = "profile:ops"
+        with self.assertRaisesRegex(ValueError, "Creating the access entry failed: .*AccessDenied"):
+            self.km.grant_access("prod")
+        with self.assertRaisesRegex(ValueError, "Pick one of"):
+            self.km.grant_access("prod", "root")
+
+
 class KubeconfigViewTest(ConnectionTestCase):
     def test_view_shows_the_tunnel_port_and_parses_as_yaml(self):
         self.km.upsert({"clusterName": "prod", "region": "eu-central-1", "profile": "ops",
