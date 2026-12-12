@@ -257,6 +257,43 @@ class KubeconfigTest(ConnectionTestCase):
         self.assertEqual([c["name"] for c in self.kubeconfig()["contexts"]], ["prod"])
 
 
+class InstancesTest(ConnectionTestCase):
+    def test_lists_running_instances_best_first_and_pins_the_chosen_bastion(self):
+        request = {"clusterName": "prod", "region": "eu-central-1", "credentials": STATIC_KEYS}
+        result = self.km.list_instances(request)
+        self.assertEqual(result["vpcId"], "vpc-cluster")
+        self.assertTrue(result["ssmStatusKnown"])
+        order = [(i["instanceId"][-1], i["name"], i["ssm"], i["inClusterVpc"]) for i in result["instances"]]
+        # Cluster VPC first (SSM online, offline, no agent), then other VPCs.
+        self.assertEqual(order, [("c", "bastion", "online", True), ("d", "", "offline", True),
+                                 ("b", "eks-node", "none", True), ("a", "other-vpc-box", "online", False)])
+        self.assertEqual(result["pinned"], "")
+        self.assertFalse(self.km.CONNECTIONS_FILE.exists())  # listing saves nothing
+        self.assertFalse(self.km.AWS_CREDENTIALS_FILE.exists())
+
+        # Saving an SSM connection pins its instance as the bastion for that account/region/VPC.
+        self.km.upsert({**request, "tunnel": {"mode": "ssm", "target": "i-0000000000000000d", "targetName": "jump"}})
+        self.assertEqual(self.km.load_connections()[0]["tunnel"]["targetName"], "jump")
+        result = self.km.list_instances({"clusterName": "prod", "region": "eu-central-1"})  # stored keys reused
+        self.assertEqual(result["pinned"], "i-0000000000000000d")
+        self.assertEqual(result["instances"][0]["instanceId"], "i-0000000000000000d")
+        self.assertTrue(result["instances"][0]["pinned"])
+
+    def test_works_without_ssm_permission(self):
+        os.environ["FAKE_SSM_DENIED"] = "1"
+        try:
+            result = self.km.list_instances({"clusterName": "prod", "region": "eu-central-1", "profile": "default"})
+        finally:
+            os.environ.pop("FAKE_SSM_DENIED")
+        self.assertFalse(result["ssmStatusKnown"])
+        self.assertEqual({i["ssm"] for i in result["instances"]}, {"unknown"})
+
+    def test_unknown_cluster_still_lists(self):
+        result = self.km.list_instances({"clusterName": "missing", "region": "eu-central-1", "profile": "default"})
+        self.assertIn("No cluster found", result["clusterError"])
+        self.assertEqual(len(result["instances"]), 4)
+
+
 class RelayTest(ConnectionTestCase):
     def test_relay_pipes_both_ways(self):
         target = socket.socket()
@@ -325,6 +362,9 @@ class ServiceApiTest(ConnectionTestCase):
         status, data = self.call("POST", "/connections", {**payload, "region": "all"})
         self.assertEqual((status, data["error"]), (400, "Enter a single AWS region, e.g. eu-central-1"))
         self.assertEqual(self.call("POST", "/connections/test", {"context": "nope"})[0], 400)
+        status, data = self.call("POST", "/connections/instances", {"clusterName": "prod", "region": "eu-central-1"})
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["instances"][0]["name"], "bastion")
         self.assertEqual(self.call("POST", "/connections/delete", {"context": "prod"}), (200, {"ok": True}))
         self.assertEqual(self.call("GET", "/connections")[1], {"connections": []})
 

@@ -25,6 +25,10 @@ services:
       - "${KUBEMAN_BIND:-127.0.0.1}:${KUBEMAN_HTTPS_PORT:-3443}:443"
     environment:
       KUBEMAN_SITE_ADDRESS: "${KUBEMAN_SITE_ADDRESS:-:80}"
+      # Caddy reads the Caddyfile once, and deploys replace the file (new inode),
+      # so a running gateway never sees a new config. deploy.sh sets this to the
+      # file's hash: when the config changes, compose recreates the gateway.
+      KUBEMAN_GATEWAY_CONFIG: "${KUBEMAN_GATEWAY_CONFIG_SHA:-}"
     volumes:
       - ./docker/Caddyfile:/etc/caddy/Caddyfile:ro
       - kubeman-gateway-data:/data

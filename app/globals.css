@@ -528,3 +528,35 @@ body.is-resizing iframe { pointer-events: none; }
   .setup-submit { height: 50px; font-size: 15px; }
   .signin-page p { font-size: 13px; } .signin-page a { height: 48px; font-size: 15px; }
 }
+
+/* SSM instance picker */
+.instance-picker { display: grid; gap: 8px; }
+.instance-picker-head { display: flex; align-items: center; gap: 8px; }
+.instance-picker-head strong { font-size: 10px; } .instance-picker-head small { color: var(--muted); font-size: 9px; }
+.instance-picker-head .secondary { margin-left: auto; height: 28px; padding: 0 10px; }
+.instance-picker-error { border: 1px solid #efc9c6; border-radius: 7px; background: #fff1f0; color: #9e403a; padding: 7px 9px; font-size: 9px; }
+.instance-filter { width: 100%; height: 32px; border: 1px solid var(--line); border-radius: 7px; padding: 0 9px; font-size: 10px; outline: none; }
+.instance-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: 5px; max-height: 240px; overflow: auto; padding: 1px; }
+.instance-option { display: flex; align-items: center; gap: 10px; width: 100%; border: 1px solid var(--line); border-radius: 8px; background: white; padding: 8px 10px; text-align: left; cursor: pointer; }
+.instance-option:hover { border-color: #b9cdbf; }
+.instance-option.active { border-color: var(--green); box-shadow: inset 0 0 0 1px var(--green); background: #f3f8f4; }
+.instance-option.other-vpc { opacity: .62; }
+.instance-main { min-width: 0; flex: 1; } .instance-main strong, .instance-main small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.instance-main strong { font-size: 10px; } .instance-main small { color: var(--muted); font-size: 8.5px; font-family: var(--font-geist-mono), monospace; margin-top: 2px; }
+.instance-badges { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px; }
+.instance-badges em { font-style: normal; font-size: 8px; font-weight: 700; border-radius: 99px; padding: 2px 7px; background: #eef1ee; color: #5d6a61; white-space: nowrap; }
+.instance-badges em.pinned { background: #fff3d6; color: #8a5a00; }
+.instance-badges em.ssm-online { background: #e6f1e8; color: #397149; }
+.instance-badges em.ssm-offline, .instance-badges em.ssm-none { background: #fdeceb; color: #a5443d; }
+@media (max-width: 760px) {
+  .instance-picker-head strong { font-size: 13px; } .instance-picker-head small { font-size: 11px; }
+  .instance-picker-head .secondary { height: 38px; font-size: 13px; }
+  .instance-picker-error { font-size: 12px; }
+  .instance-list { max-height: 45dvh; }
+  .instance-option { padding: 11px 12px; flex-wrap: wrap; min-width: 0; }
+  .instance-main { flex: 1 1 100%; }
+  .instance-picker-head { flex-wrap: wrap; } .instance-picker-head small { flex: 1 1 auto; }
+  .instance-main strong { font-size: 14px; } .instance-main small { font-size: 11px; }
+  .instance-badges { justify-content: flex-start; width: 100%; }
+  .instance-badges em { font-size: 10.5px; padding: 3px 8px; }
+}

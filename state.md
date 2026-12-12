@@ -243,8 +243,23 @@ real shell, Google-identity RBAC.
 - Verified in headless Chrome at 390×844 (touch) against a real ttyd + identity service;
   desktop layout unchanged. Not tested on a physical iPhone/Android yet.
 
+## Gateway config reload, SSM instance picker (2026-12-12)
+
+- Bug: after deploying `a9b07b8`, `/_km/aws/connections` returned 404. `deploy.sh` replaces
+  `docker/Caddyfile` (new file), but the running gateway keeps the old config: Caddy reads it
+  once, its admin API is off, and compose saw no change to recreate it. Now `deploy.sh`
+  exports the Caddyfile hash and compose passes it to the gateway as an environment
+  variable, so a config change recreates the gateway.
+- SSM tunnels: "Running instances" picker (`POST /_km/aws/connections/instances`, same
+  permissions as creating a connection) lists running EC2 with Name tag, IP, AZ, VPC and SSM
+  agent status; cluster-VPC + SSM-online first. Saving a connection pins its instance as the
+  bastion for that account/region/VPC (`~/.kubeman/bastions.json`); it is listed first and
+  preselected next time. Needs `ec2:DescribeInstances`; `ssm:DescribeInstanceInformation`
+  is optional (status shows "unknown" without it).
+
 ## Session log
 
+- 2026-12-12 — Gateway recreated on config change (fixes connections 404); SSM instance picker with pinned bastion.
 - 2026-12-12 — Phone layout and touch terminal mode.
 - 2026-12-12 — Cluster connections: kubeconfig get (profile / pasted creds / role), SSM and
   SSH tunnels, admin UI, gateway routes, tests. Fixed terminal cluster switching for EKS.

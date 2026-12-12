@@ -105,7 +105,7 @@ def main():
             "endpoint": os.environ.get("FAKE_EKS_ENDPOINT", f"https://ABC123.gr7.{region}.eks.amazonaws.com"),
             "certificateAuthority": {"data": os.environ.get("FAKE_EKS_CA", "Q0FEQVRB")},
             "status": "ACTIVE", "version": "1.31",
-            "resourcesVpcConfig": {"endpointPublicAccess": False, "endpointPrivateAccess": True},
+            "resourcesVpcConfig": {"endpointPublicAccess": False, "endpointPrivateAccess": True, "vpcId": "vpc-cluster"},
         }}))
     elif command == "eks get-token":
         cluster = option(args, "--cluster-name")
@@ -113,6 +113,29 @@ def main():
         token = f"k8s-aws-v1.{cluster}.{identity}.{role}".replace("/", "_")
         print(json.dumps({"kind": "ExecCredential", "apiVersion": "client.authentication.k8s.io/v1beta1", "spec": {},
                           "status": {"expirationTimestamp": "2099-01-01T00:00:00Z", "token": token}}))
+    elif command == "ec2 describe-instances":
+        if "Name=instance-state-name,Values=running" not in args:
+            fail("expected a running-state filter", 2)
+        def instance(iid, vpc, name=None, ip="10.0.0.1"):
+            item = {"InstanceId": iid, "VpcId": vpc, "PrivateIpAddress": ip, "InstanceType": "t3.micro",
+                    "Placement": {"AvailabilityZone": region + "a"}, "PlatformDetails": "Linux/UNIX"}
+            if name:
+                item["Tags"] = [{"Key": "Name", "Value": name}, {"Key": "env", "Value": "prod"}]
+            return item
+        print(json.dumps({"Reservations": [
+            {"Instances": [instance("i-0000000000000000a", "vpc-other", "other-vpc-box", "172.31.0.5")]},
+            {"Instances": [instance("i-0000000000000000b", "vpc-cluster", "eks-node", "10.0.4.21"),
+                           instance("i-0000000000000000c", "vpc-cluster", "bastion", "10.0.1.20")]},
+            {"Instances": [instance("i-0000000000000000d", "vpc-cluster", None, "10.0.2.9")]},
+        ]}))
+    elif command == "ssm describe-instance-information":
+        if os.environ.get("FAKE_SSM_DENIED"):
+            fail("User is not authorized to perform: ssm:DescribeInstanceInformation")
+        print(json.dumps({"InstanceInformationList": [
+            {"InstanceId": "i-0000000000000000a", "PingStatus": "Online"},
+            {"InstanceId": "i-0000000000000000c", "PingStatus": "Online"},
+            {"InstanceId": "i-0000000000000000d", "PingStatus": "ConnectionLost"},
+        ]}))
     elif command == "ssm start-session":
         parameters = json.loads(option(args, "--parameters"))
         if option(args, "--document-name") != "AWS-StartPortForwardingSessionToRemoteHost":

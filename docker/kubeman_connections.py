@@ -42,6 +42,8 @@ KUBECONFIG_FILE = STATE_DIR / "managed-kubeconfig"
 SECRETS_DIR = STATE_DIR / "secrets"
 AWS_CREDENTIALS_FILE = SECRETS_DIR / "aws-credentials"
 KNOWN_HOSTS_FILE = SECRETS_DIR / "known_hosts"
+# The SSM instance last chosen per account/region/VPC ("bastion"), offered first next time.
+BASTIONS_FILE = STATE_DIR / "bastions.json"
 
 # Name other containers use to reach the tunnels (the compose service name).
 TUNNEL_HOST = os.environ.get("KUBEMAN_TUNNEL_HOST", "kubeman-aws")
@@ -329,6 +331,9 @@ def validate_request(payload, existing):
         if not INSTANCE_RE.match(target):
             raise ConnectionError_("SSM target must be an instance ID such as i-0123456789abcdef0")
         tunnel["target"] = target
+        target_name = _clean(tunnel_in, "targetName", 256)
+        if target_name:
+            tunnel["targetName"] = target_name
     elif mode == "ssh":
         host = _clean(tunnel_in, "host", 253)
         user = _clean(tunnel_in, "user", 32) or "ec2-user"
@@ -374,7 +379,7 @@ def describe(record, env):
         raise ConnectionError_(f"Cluster {record['clusterName']} has no API endpoint yet (status {cluster.get('status', 'unknown')})")
     vpc = cluster.get("resourcesVpcConfig", {})
     return {
-        "endpoint": endpoint, "certificateAuthority": ca,
+        "endpoint": endpoint, "certificateAuthority": ca, "vpcId": vpc.get("vpcId", ""),
         "status": cluster.get("status", ""), "version": cluster.get("version", ""),
         "arn": cluster.get("arn", ""),
         "endpointPublicAccess": bool(vpc.get("endpointPublicAccess")),
@@ -383,18 +388,98 @@ def describe(record, env):
     }
 
 
+def request_env(record, creds, session_name):
+    """AWS environment for a request that may not be saved yet: pasted keys are
+    used directly (and only stored once the connection is saved)."""
+    if not creds:
+        return identity_env(record, session_name=session_name)
+    env = _temporary_keys_env(record["region"], creds)
+    if record["roleArn"]:
+        assumed = aws(env, "sts", "assume-role", "--role-arn", record["roleArn"], "--role-session-name", session_name)["Credentials"]
+        env = _temporary_keys_env(record["region"], {"accessKeyId": assumed["AccessKeyId"], "secretAccessKey": assumed["SecretAccessKey"], "sessionToken": assumed["SessionToken"]})
+    return env
+
+
+# ---------------------------------------------------------- SSM bastions ---
+
+def bastion_key(account_id, region, vpc_id):
+    return f"{account_id}/{region}/{vpc_id or '-'}"
+
+
+def load_bastions():
+    try:
+        data = json.loads(BASTIONS_FILE.read_text())
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def pin_bastion(record):
+    """Remember the SSM instance used for this account/region/VPC."""
+    tunnel = record["tunnel"]
+    bastions = load_bastions()
+    bastions[bastion_key(record.get("accountId", ""), record["region"], record.get("vpcId", ""))] = {
+        "instanceId": tunnel["target"], "name": tunnel.get("targetName", ""), "pinnedAt": now_iso(),
+        "context": record["context"],
+    }
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    temp = BASTIONS_FILE.with_suffix(".tmp")
+    temp.write_text(json.dumps(bastions, indent=2))
+    temp.replace(BASTIONS_FILE)
+
+
+def _tag(tags, key):
+    return next((tag.get("Value", "") for tag in tags or [] if tag.get("Key") == key), "")
+
+
+def list_instances(payload):
+    """Running EC2 instances an SSM tunnel could go through, best candidates first:
+    the pinned bastion, then instances in the cluster's VPC, then SSM-online ones."""
+    existing = load_connections()
+    record, creds, _ = validate_request({**payload, "tunnel": {"mode": "none"}}, existing)
+    env = request_env(record, creds, "kubeman-instances")
+    account_id = aws(env, "sts", "get-caller-identity").get("Account", "")
+    vpc_id, cluster_error = "", ""
+    try:
+        cluster = aws(env, "eks", "describe-cluster", "--name", record["clusterName"]).get("cluster", {})
+        vpc_id = cluster.get("resourcesVpcConfig", {}).get("vpcId", "")
+    except ConnectionError_ as error:
+        cluster_error = str(error)
+    reservations = aws(env, "ec2", "describe-instances", "--filters", "Name=instance-state-name,Values=running", timeout=90).get("Reservations", [])
+    try:
+        info = aws(env, "ssm", "describe-instance-information", timeout=60).get("InstanceInformationList", [])
+        ssm = {item.get("InstanceId"): item.get("PingStatus", "") for item in info}
+    except ConnectionError_:
+        ssm = None  # No ssm:DescribeInstanceInformation; the list still works.
+    pinned = load_bastions().get(bastion_key(account_id, record["region"], vpc_id), {})
+    instances = []
+    for reservation in reservations:
+        for item in reservation.get("Instances", []):
+            instance_id = item.get("InstanceId", "")
+            instances.append({
+                "instanceId": instance_id,
+                "name": _tag(item.get("Tags"), "Name"),
+                "privateIp": item.get("PrivateIpAddress", ""),
+                "availabilityZone": (item.get("Placement") or {}).get("AvailabilityZone", ""),
+                "instanceType": item.get("InstanceType", ""),
+                "vpcId": item.get("VpcId", ""),
+                "platform": item.get("PlatformDetails", ""),
+                "inClusterVpc": bool(vpc_id) and item.get("VpcId") == vpc_id,
+                "ssm": "unknown" if ssm is None else ("online" if ssm.get(instance_id) == "Online" else "offline" if instance_id in ssm else "none"),
+                "pinned": instance_id == pinned.get("instanceId"),
+            })
+    rank = {"online": 0, "unknown": 1, "offline": 2, "none": 3}
+    instances.sort(key=lambda item: (not item["pinned"], not item["inClusterVpc"], rank[item["ssm"]], (item["name"] or "~").lower(), item["instanceId"]))
+    return {"instances": instances, "vpcId": vpc_id, "pinned": pinned.get("instanceId", ""),
+            "ssmStatusKnown": ssm is not None, "clusterError": cluster_error}
+
+
 def upsert(payload, tunnels=None):
     with _lock:
         existing = load_connections()
         record, creds, ssh_key = validate_request(payload, existing)
         # Validate the identity and fetch the cluster before saving anything.
-        if creds:
-            env = _temporary_keys_env(record["region"], creds)
-            if record["roleArn"]:
-                assumed = aws(env, "sts", "assume-role", "--role-arn", record["roleArn"], "--role-session-name", "kubeman-connect")["Credentials"]
-                env = _temporary_keys_env(record["region"], {"accessKeyId": assumed["AccessKeyId"], "secretAccessKey": assumed["SecretAccessKey"], "sessionToken": assumed["SessionToken"]})
-        else:
-            env = identity_env(record, session_name="kubeman-connect")
+        env = request_env(record, creds, "kubeman-connect")
         details = describe(record, env)
         record.update(details)
         record["updatedAt"] = now_iso()
@@ -414,6 +499,8 @@ def upsert(payload, tunnels=None):
         write_kubeconfig(items)
         if tunnels:
             tunnels.sync(items)
+        if record["tunnel"]["mode"] == "ssm":
+            pin_bastion(record)
 
         warnings = []
         if record["tunnel"]["mode"] == "none" and not record["endpointPublicAccess"]:

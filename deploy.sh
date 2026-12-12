@@ -17,6 +17,9 @@ install -d -m 0700 kube aws
 
 compose() { docker compose -f compose.yaml -f compose.prod.yml "$@"; }
 export ECR_REGISTRY
+# Recreate the gateway whenever its config changes (see compose.yaml).
+KUBEMAN_GATEWAY_CONFIG_SHA="$(sha256sum docker/Caddyfile | cut -c1-16)"
+export KUBEMAN_GATEWAY_CONFIG_SHA
 
 # Without its Caddyfile the gateway silently serves Caddy's welcome page.
 [ -f docker/Caddyfile ] || { echo "✗ docker/Caddyfile is missing" >&2; exit 1; }

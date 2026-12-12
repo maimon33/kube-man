@@ -60,8 +60,8 @@
 	handle /_km/aws/connections* {
 		@read expression `{method} == "GET" && {path} == "/_km/aws/connections"`
 		@test expression `{method} == "POST" && {path} == "/_km/aws/connections/test"`
-		@write expression `{method} == "POST" && ({path} == "/_km/aws/connections" || {path} == "/_km/aws/connections/delete")`
-		@other expression `!(({method} == "GET" && {path} == "/_km/aws/connections") || ({method} == "POST" && ({path} == "/_km/aws/connections" || {path} == "/_km/aws/connections/test" || {path} == "/_km/aws/connections/delete")))`
+		@write expression `{method} == "POST" && ({path} == "/_km/aws/connections" || {path} == "/_km/aws/connections/delete" || {path} == "/_km/aws/connections/instances")`
+		@other expression `!(({method} == "GET" && {path} == "/_km/aws/connections") || ({method} == "POST" && ({path} == "/_km/aws/connections" || {path} == "/_km/aws/connections/test" || {path} == "/_km/aws/connections/delete" || {path} == "/_km/aws/connections/instances")))`
 		route {
 			respond @other "Not found" 404
 			forward_auth @read kubeman-bootstrap:7683 {

@@ -185,6 +185,7 @@ class Handler(BaseHTTPRequestHandler):
             "/connections": lambda payload: connections.upsert(payload, TUNNELS),
             "/connections/delete": lambda payload: connections.remove(str(payload.get("context", "")), TUNNELS),
             "/connections/test": lambda payload: connections.test_connection(str(payload.get("context", ""))),
+            "/connections/instances": connections.list_instances,
         }
         handler = routes.get(self.path)
         if not handler:

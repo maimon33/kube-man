@@ -13,7 +13,7 @@ type TunnelStatus = { state: "starting" | "connecting" | "up" | "down" | "error"
 /** One kubeconfig context managed by KubeMan (see docker/kubeman_connections.py). */
 type ClusterConnection = {
   context: string; clusterName: string; region: string; auth: "profile" | "keys"; profile: string; roleArn: string;
-  tunnel: { mode: TunnelMode; target?: string; host?: string; user?: string; sshPort?: number; port?: number };
+  tunnel: { mode: TunnelMode; target?: string; targetName?: string; host?: string; user?: string; sshPort?: number; port?: number };
   endpoint: string; status: string; version: string; endpointPublicAccess: boolean; endpointPrivateAccess: boolean;
   identityArn: string; accountId: string; updatedAt: string; tunnelStatus?: TunnelStatus;
 };
@@ -21,8 +21,14 @@ type ClusterConnection = {
 type ConnectionDraft = { clusterName?: string; region?: string; existing?: ClusterConnection };
 type ConnectionInput = {
   clusterName: string; region: string; context: string; profile: string; credentials: string; roleArn: string;
-  tunnel: { mode: TunnelMode; target?: string; host?: string; user?: string; sshPort?: string; privateKey?: string };
+  tunnel: { mode: TunnelMode; target?: string; targetName?: string; host?: string; user?: string; sshPort?: string; privateKey?: string };
 };
+/** A running EC2 instance offered as the SSM hop (see list_instances in kubeman_connections.py). */
+type Ec2Instance = {
+  instanceId: string; name: string; privateIp: string; availabilityZone: string; instanceType: string; vpcId: string;
+  inClusterVpc: boolean; ssm: "online" | "offline" | "none" | "unknown"; pinned: boolean;
+};
+type InstanceList = { instances: Ec2Instance[]; vpcId: string; pinned: string; ssmStatusKnown: boolean; clusterError: string };
 type AwsCluster = {
   name: string; region: string; status: string; version: string; platformVersion: string;
   endpoint: string; endpointIps: string[]; assignedRoleArn: string; assignedRoleName: string;
@@ -616,8 +622,8 @@ export AWS_SESSION_TOKEN="…"
 
 — or a credentials block (aws_access_key_id = …), or JSON from aws sts assume-role`;
 
-function ModalShell({ title, description, busy, busyLabel, submitLabel, error, close, onSubmit, children }: { title: string; description: string; busy: boolean; busyLabel: string; submitLabel: string; error: string; close: () => void; onSubmit: (event: FormEvent<HTMLFormElement>) => void; children: React.ReactNode }) {
-  return <div className="modal-backdrop" onMouseDown={(event) => event.target === event.currentTarget && !busy && close()}><form className="modal modal-wide" role="dialog" aria-modal="true" aria-label={title} onSubmit={onSubmit}><div className="modal-head"><div><h2>{title}</h2><p>{description}</p></div><button type="button" className="close" onClick={close} aria-label="Close">×</button></div><div className="modal-body modal-scroll">{children}{error && <div className="modal-error" role="alert">{error}</div>}</div><div className="modal-foot"><button type="button" className="secondary" onClick={close} disabled={busy}>Cancel</button><button type="submit" className="primary" disabled={busy}>{busy ? busyLabel : submitLabel}</button></div></form></div>;
+function ModalShell({ title, description, busy, busyLabel, submitLabel, error, close, onSubmit, formRef, children }: { title: string; description: string; busy: boolean; busyLabel: string; submitLabel: string; error: string; close: () => void; onSubmit: (event: FormEvent<HTMLFormElement>) => void; formRef?: RefObject<HTMLFormElement | null>; children: React.ReactNode }) {
+  return <div className="modal-backdrop" onMouseDown={(event) => event.target === event.currentTarget && !busy && close()}><form ref={formRef} className="modal modal-wide" role="dialog" aria-modal="true" aria-label={title} onSubmit={onSubmit}><div className="modal-head"><div><h2>{title}</h2><p>{description}</p></div><button type="button" className="close" onClick={close} aria-label="Close">×</button></div><div className="modal-body modal-scroll">{children}{error && <div className="modal-error" role="alert">{error}</div>}</div><div className="modal-foot"><button type="button" className="secondary" onClick={close} disabled={busy}>Cancel</button><button type="submit" className="primary" disabled={busy}>{busy ? busyLabel : submitLabel}</button></div></form></div>;
 }
 
 function useSubmit<T>(submit: (input: T) => Promise<void>) {
@@ -653,20 +659,60 @@ function ConnectionModal({ draft, clusters, close, submit }: { draft: Connection
   const [clusterName, setClusterName] = useState(existing?.clusterName ?? draft.clusterName ?? "");
   const discovered = clusters.find((item) => item.name === clusterName);
   const privateEndpoint = discovered ? !discovered.endpointPublicAccess : existing ? !existing.endpointPublicAccess : false;
+  const formRef = useRef<HTMLFormElement>(null);
+  // SSM instance picker.
+  const [target, setTarget] = useState(existing?.tunnel.target ?? "");
+  const [targetName, setTargetName] = useState(existing?.tunnel.targetName ?? "");
+  const [instanceList, setInstanceList] = useState<InstanceList | null>(null);
+  const [instancesBusy, setInstancesBusy] = useState(false);
+  const [instancesError, setInstancesError] = useState("");
+  const [instanceFilter, setInstanceFilter] = useState("");
+
+  /** Identity + cluster fields as they are in the form right now. */
+  function identityFields() {
+    const form = new FormData(formRef.current ?? undefined);
+    const value = (name: string) => String(form.get(name) ?? "").trim();
+    return {
+      clusterName: value("clusterName"), region: value("region"), context: existing?.context ?? value("context"),
+      profile: auth === "profile" ? value("profile") : "", credentials: auth === "keys" ? String(form.get("credentials") ?? "") : "",
+      roleArn: value("roleArn"),
+    };
+  }
+
+  async function findInstances() {
+    const fields = identityFields();
+    if (!fields.clusterName || !fields.region) { setInstancesError("Enter the cluster name and region first."); return; }
+    setInstancesBusy(true); setInstancesError("");
+    try {
+      const result = await api<InstanceList>("/_km/aws/connections/instances", { method: "POST", body: fields });
+      setInstanceList(result);
+      const pinned = result.instances.find((item) => item.pinned);
+      // Preselect the pinned bastion, or the only good candidate.
+      const candidates = result.instances.filter((item) => item.inClusterVpc && item.ssm !== "none" && item.ssm !== "offline");
+      const pick = !target ? pinned ?? (candidates.length === 1 ? candidates[0] : undefined) : undefined;
+      if (pick) { setTarget(pick.instanceId); setTargetName(pick.name); }
+    } catch (failure) {
+      setInstancesError(failure instanceof Error ? failure.message : "Could not list instances");
+    } finally { setInstancesBusy(false); }
+  }
+
+  function chooseMode(value: TunnelMode) {
+    setMode(value);
+    if (value === "ssm" && !instanceList && !instancesBusy) findInstances();
+  }
+
   function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const form = new FormData(event.currentTarget);
     const value = (name: string) => String(form.get(name) ?? "").trim();
     run({
-      clusterName: value("clusterName"), region: value("region"), context: existing?.context ?? value("context"),
-      profile: auth === "profile" ? value("profile") : "", credentials: auth === "keys" ? String(form.get("credentials") ?? "") : "",
-      roleArn: value("roleArn"),
-      tunnel: mode === "ssm" ? { mode, target: value("target") }
+      ...identityFields(),
+      tunnel: mode === "ssm" ? { mode, target: target.trim(), targetName: instanceList?.instances.find((item) => item.instanceId === target.trim())?.name ?? (target.trim() === existing?.tunnel.target ? targetName : "") }
         : mode === "ssh" ? { mode, host: value("host"), sshPort: value("sshPort"), user: value("sshUser"), privateKey: String(form.get("privateKey") ?? "") }
           : { mode },
     });
   }
-  return <ModalShell title={existing ? `Edit ${existing.context}` : "Get kubeconfig"} description="Create a kubeconfig context for an EKS cluster that authenticates with AWS IAM (aws eks get-token), optionally through a tunnel to a private API endpoint." busy={busy} busyLabel="Checking AWS & cluster…" submitLabel={existing ? "Save changes" : "Get kubeconfig"} error={error} close={close} onSubmit={handleSubmit}>
+  return <ModalShell title={existing ? `Edit ${existing.context}` : "Get kubeconfig"} description="Create a kubeconfig context for an EKS cluster that authenticates with AWS IAM (aws eks get-token), optionally through a tunnel to a private API endpoint." busy={busy} busyLabel="Checking AWS & cluster…" submitLabel={existing ? "Save changes" : "Get kubeconfig"} error={error} close={close} onSubmit={handleSubmit} formRef={formRef}>
     <div className="field-grid"><Field label="EKS cluster name"><input name="clusterName" required value={clusterName} onChange={(event) => setClusterName(event.target.value)} list="kubeman-discovered-clusters" placeholder="production" autoComplete="off" readOnly={Boolean(existing)}/><datalist id="kubeman-discovered-clusters">{clusters.map((item) => <option key={`${item.region}:${item.name}`} value={item.name}>{item.region}</option>)}</datalist></Field><Field label="Region"><input name="region" required key={discovered?.region ?? "region"} defaultValue={existing?.region ?? draft.region ?? discovered?.region ?? ""} placeholder="eu-central-1" autoComplete="off" readOnly={Boolean(existing)}/></Field></div>
     {!existing && <Field label="Context name (optional)"><input name="context" placeholder={clusterName || "defaults to the cluster name"} autoComplete="off"/></Field>}
     <fieldset className="choice-set"><legend>AWS identity for IAM authentication</legend>
@@ -677,12 +723,33 @@ function ConnectionModal({ draft, clusters, close, submit }: { draft: Connection
       <Field label="Assume role ARN (optional)"><input name="roleArn" defaultValue={existing?.roleArn ?? ""} placeholder="arn:aws:iam::123456789012:role/EksAdmin" autoComplete="off"/></Field>
     </fieldset>
     <fieldset className="choice-set"><legend>Reach the API endpoint</legend>
-      <div className="segmented wide" role="radiogroup" aria-label="Tunnel mode">{([["none", "Direct"], ["ssm", "SSM Session Manager"], ["ssh", "SSH bastion"]] as const).map(([value, label]) => <button type="button" role="radio" aria-checked={mode === value} key={value} className={mode === value ? "active" : ""} onClick={() => setMode(value)}>{label}</button>)}</div>
+      <div className="segmented wide" role="radiogroup" aria-label="Tunnel mode">{([["none", "Direct"], ["ssm", "SSM Session Manager"], ["ssh", "SSH bastion"]] as const).map(([value, label]) => <button type="button" role="radio" aria-checked={mode === value} key={value} className={mode === value ? "active" : ""} onClick={() => chooseMode(value)}>{label}</button>)}</div>
       {mode === "none" && <small className="field-hint">{privateEndpoint ? "⚠ This cluster's endpoint is private — use SSM or SSH unless KubeMan runs inside its VPC." : "kubectl talks to the EKS endpoint directly."}</small>}
-      {mode === "ssm" && <><Field label="Instance ID"><input name="target" required defaultValue={existing?.tunnel.target ?? ""} placeholder="i-0123456789abcdef0" autoComplete="off"/></Field><small className="field-hint">An instance in the cluster&apos;s VPC with the SSM agent. The identity above needs <code>ssm:StartSession</code> on it and on the <code>AWS-StartPortForwardingSessionToRemoteHost</code> document; the instance must reach the endpoint on 443.</small></>}
+      {mode === "ssm" && <InstancePicker list={instanceList} busy={instancesBusy} error={instancesError} filter={instanceFilter} setFilter={setInstanceFilter} target={target} choose={(item) => { setTarget(item.instanceId); setTargetName(item.name); }} refresh={findInstances}>
+        <Field label="Instance ID"><input name="target" required value={target} onChange={(event) => { setTarget(event.target.value); setTargetName(""); }} placeholder="i-0123456789abcdef0" autoComplete="off" className="mono"/></Field>
+        <small className="field-hint">The chosen instance is pinned as this VPC&apos;s bastion and offered first next time. The identity above needs <code>ec2:DescribeInstances</code> to list, and <code>ssm:StartSession</code> on the instance and the <code>AWS-StartPortForwardingSessionToRemoteHost</code> document to connect; the instance must reach the endpoint on 443.</small>
+      </InstancePicker>}
       {mode === "ssh" && <><div className="field-grid three"><Field label="Host or IP"><input name="host" required defaultValue={existing?.tunnel.host ?? ""} placeholder="10.0.1.20 or bastion.example.com" autoComplete="off"/></Field><Field label="User"><input name="sshUser" defaultValue={existing?.tunnel.user ?? "ec2-user"} autoComplete="off"/></Field><Field label="Port"><input name="sshPort" defaultValue={String(existing?.tunnel.sshPort ?? 22)} inputMode="numeric" autoComplete="off"/></Field></div><Field label={existing?.tunnel.mode === "ssh" ? "Private key (leave empty to keep the stored key)" : "Private key"}><textarea name="privateKey" rows={5} required={existing?.tunnel.mode !== "ssh"} placeholder={"-----BEGIN OPENSSH PRIVATE KEY-----\n…\n-----END OPENSSH PRIVATE KEY-----"} spellCheck={false} autoComplete="off" className="mono"/></Field><small className="field-hint">Unencrypted key, stored owner-only. The host key is pinned on first connect.</small></>}
     </fieldset>
   </ModalShell>;
+}
+
+const SSM_LABELS: Record<Ec2Instance["ssm"], string> = { online: "SSM online", offline: "SSM offline", none: "no SSM agent", unknown: "SSM status unknown" };
+
+function InstancePicker({ list, busy, error, filter, setFilter, target, choose, refresh, children }: { list: InstanceList | null; busy: boolean; error: string; filter: string; setFilter: (value: string) => void; target: string; choose: (item: Ec2Instance) => void; refresh: () => void; children: React.ReactNode }) {
+  const query = filter.trim().toLowerCase();
+  const shown = (list?.instances ?? []).filter((item) => !query || [item.name, item.instanceId, item.privateIp, item.vpcId].some((text) => text.toLowerCase().includes(query)));
+  return <div className="instance-picker">
+    <div className="instance-picker-head"><strong>Running instances</strong>{list && <small>{list.instances.length} found{list.vpcId ? ` · cluster VPC ${list.vpcId}` : ""}</small>}<button type="button" className="secondary" onClick={refresh} disabled={busy}>{busy ? "Loading…" : list ? "Refresh" : "Find instances"}</button></div>
+    {error && <div className="instance-picker-error">{error}</div>}
+    {list?.clusterError && <small className="field-hint">⚠ {list.clusterError} — showing instances from every VPC.</small>}
+    {list && list.instances.length > 6 && <input className="instance-filter" value={filter} onChange={(event) => setFilter(event.target.value)} placeholder="Filter by name, ID, IP or VPC" aria-label="Filter instances" autoComplete="off" />}
+    {list && (shown.length ? <div className="instance-list" role="radiogroup" aria-label="SSM instance">{shown.map((item) => <button type="button" role="radio" aria-checked={target === item.instanceId} key={item.instanceId} className={`instance-option ${target === item.instanceId ? "active" : ""} ${item.inClusterVpc ? "" : "other-vpc"}`} onClick={() => choose(item)}>
+      <span className="instance-main"><strong>{item.name || "(no Name tag)"}</strong><small>{item.instanceId} · {item.privateIp || "no IP"} · {item.availabilityZone} · {item.instanceType}</small></span>
+      <span className="instance-badges">{item.pinned && <em className="pinned">📌 Bastion</em>}<em className={`ssm-${item.ssm}`}>{SSM_LABELS[item.ssm]}</em>{!item.inClusterVpc && <em className="vpc">other VPC</em>}</span>
+    </button>)}</div> : <div className="connection-empty">{list.instances.length ? "No instance matches the filter." : "No running instances in this region."}</div>)}
+    {children}
+  </div>;
 }
 
 function TunnelBadge({ status, mode }: { status?: TunnelStatus; mode: TunnelMode }) {
@@ -697,7 +764,7 @@ function ConnectionsPanel({ connections, canManage, onAdd, onEdit, onRemove, onT
     {connections.length ? <div className="connection-list">{connections.map((item) => <div className="connection-row" key={item.context}>
       <div className="credential-icon">K8s</div>
       <div><strong>{item.context}</strong><span>{item.clusterName} · {item.region} · Kubernetes {item.version || "—"} · {item.endpointPublicAccess ? "public" : "private"} endpoint</span><small title={item.identityArn}>IAM: {item.auth === "keys" ? "pasted credentials" : `profile ${item.profile}`}{item.roleArn ? ` → ${iamLabel(item.roleArn)}` : ""}</small></div>
-      <div className="connection-route">{item.tunnel.mode === "none" ? <span className="tunnel-badge direct"><i />Direct</span> : <><TunnelBadge status={item.tunnelStatus} mode={item.tunnel.mode} /><small>{item.tunnel.mode === "ssm" ? item.tunnel.target : `${item.tunnel.user}@${item.tunnel.host}${item.tunnel.sshPort && item.tunnel.sshPort !== 22 ? `:${item.tunnel.sshPort}` : ""}`}</small>{item.tunnelStatus?.message && item.tunnelStatus.state !== "up" && <small className="tunnel-error" title={item.tunnelStatus.message}>{item.tunnelStatus.message}</small>}</>}</div>
+      <div className="connection-route">{item.tunnel.mode === "none" ? <span className="tunnel-badge direct"><i />Direct</span> : <><TunnelBadge status={item.tunnelStatus} mode={item.tunnel.mode} /><small>{item.tunnel.mode === "ssm" ? (item.tunnel.targetName ? `📌 ${item.tunnel.targetName} · ${item.tunnel.target}` : item.tunnel.target) : `${item.tunnel.user}@${item.tunnel.host}${item.tunnel.sshPort && item.tunnel.sshPort !== 22 ? `:${item.tunnel.sshPort}` : ""}`}</small>{item.tunnelStatus?.message && item.tunnelStatus.state !== "up" && <small className="tunnel-error" title={item.tunnelStatus.message}>{item.tunnelStatus.message}</small>}</>}</div>
       <div className="connection-actions"><button className="secondary" onClick={() => onTest(item)}>Test</button>{canManage && <><button className="secondary" onClick={() => onEdit(item)}>Edit</button><button className="secondary danger" onClick={() => onRemove(item)}>Remove</button></>}</div>
     </div>)}</div> : <div className="connection-empty">No kubeconfig contexts yet. {canManage ? "Use “Get kubeconfig” here or on a discovered cluster." : "Ask an administrator to add one."} The terminal still uses the mounted ~/.kube/config.</div>}
   </div></details>;
