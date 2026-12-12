@@ -5,6 +5,8 @@ requested_context="${1:-}"
 source_config="$HOME/.kube/config"
 working_dir="$HOME/.kubeman"
 working_config="$working_dir/kubeconfig"
+# Contexts created in Administration → Cluster connections (written by kubeman-aws).
+managed_config="$working_dir/managed-kubeconfig"
 
 mkdir -p "$working_dir"
 chmod 700 "$working_dir"
@@ -16,7 +18,13 @@ if [[ -f "$source_config" ]]; then
   mv "$temp_config" "$working_config"
 fi
 
-export KUBECONFIG="$working_config"
+# The writable copy comes first so `kubectl config use-context` writes there and
+# never into the generated file (kubectl writes to the first file that exists).
+if [[ ! -f "$working_config" ]]; then
+  printf 'apiVersion: v1\nkind: Config\n' > "$working_config"
+  chmod 600 "$working_config"
+fi
+export KUBECONFIG="$working_config:$managed_config"
 
 if [[ -n "$requested_context" && "$requested_context" =~ ^[A-Za-z0-9._:@/-]+$ ]] \
   && kubectl config get-contexts -o name 2>/dev/null | grep -Fqx -- "$requested_context"; then

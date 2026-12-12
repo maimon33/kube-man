@@ -29,8 +29,13 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Identity service tests
+      - name: Identity and cluster-connection tests
         run: python3 -m unittest discover -s tests -p "test_*.py" -v
+
+      # A gateway config that does not parse would also break deploy.sh's
+      # rollback (it keeps the new files), so refuse it before building.
+      - name: Validate gateway config
+        run: docker run --rm -v "$PWD/docker/Caddyfile:/etc/caddy/Caddyfile:ro" caddy:2-alpine caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
 
   build-and-push:
     needs: test

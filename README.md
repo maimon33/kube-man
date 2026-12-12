@@ -79,6 +79,35 @@ Nano, networking tools, and standard Linux utilities are installed. Your Mac's
 `~/.kube` and `~/.aws` directories are mounted read-only. The Docker socket and
 Mac filesystem are not exposed.
 
+### Cluster connections (kubeconfig and tunnels)
+
+**Admin → Cluster connections → Get kubeconfig** (or **Get kubeconfig** on a
+discovered cluster) creates a kubeconfig context for an EKS cluster:
+
+- **Cluster name and region**, an optional **context name** (defaults to the cluster name).
+- **AWS identity for IAM authentication:** a mounted AWS profile, or credentials
+  pasted into the text box (`export AWS_…` lines from the AWS access portal, a
+  credentials-file block, or `aws sts assume-role` JSON), plus an optional role to assume.
+  kubectl runs `aws eks get-token` with this identity on every token refresh, so pasted
+  keys are kept in an owner-only file (`~/.kubeman/secrets/aws-credentials` in the
+  shell-home volume). Temporary keys stop working when they expire: edit the
+  connection and paste fresh ones.
+- **Reach the API endpoint:** direct, **SSM** (instance ID; port forwarding to the
+  endpoint through Session Manager) or **SSH** (host or IP, user, port, unencrypted
+  private key; the host key is pinned on first connect). Tunnels run in
+  `kubeman-aws`, reconnect on their own, and the kubeconfig points at them with
+  `tls-server-name` set to the EKS endpoint so its certificate still validates.
+
+The terminal sees these contexts next to the mounted `~/.kube/config`; picking one
+in the cluster selector switches the terminal to it. **Test** calls `/version`
+through the same kubeconfig. Creating or changing connections needs both
+`clusters:manage` and `credentials:manage`.
+
+The IAM identity still needs access inside the cluster (an EKS access entry or an
+`aws-auth` mapping), and for SSM: `ssm:StartSession` on the instance and the
+`AWS-StartPortForwardingSessionToRemoteHost` document, an SSM agent on the
+instance, and a route from it to the endpoint on 443.
+
 To use a different port, run `KUBEMAN_PORT=8080 docker compose up --build -d`
 (the redirect URI changes with it).
 

@@ -334,3 +334,197 @@ body.is-resizing iframe { pointer-events: none; }
 .audit-row small { grid-column: 2 / 4; color: var(--muted); font-size: 9px; }
 .signin-error { margin: 0 0 14px; text-align: left; }
 @media (max-width: 720px) { .member-row.access { grid-template-columns: 1fr; } .audit-row { grid-template-columns: 1fr; } .audit-row small { grid-column: auto; } }
+
+/* Cluster connections: kubeconfig + tunnels */
+.field textarea { width: 100%; min-height: 72px; resize: vertical; border: 1px solid var(--line); border-radius: 7px; padding: 8px 10px; outline: none; font-size: 11px; line-height: 1.45; color: var(--ink); }
+.field textarea:focus { border-color: #79a689; box-shadow: 0 0 0 3px #e2eee5; }
+.field textarea.mono, .field input.mono { font-family: var(--font-geist-mono), ui-monospace, monospace; font-size: 10px; }
+.field input[readonly] { background: #f6f8f6; color: #58645b; }
+.field-hint { display: block; margin-top: 5px; color: var(--muted); font-size: 9px; line-height: 1.5; }
+.field-hint code, .connection-empty code { font-family: var(--font-geist-mono), monospace; font-size: 8.5px; background: #eef2ee; padding: 1px 4px; border-radius: 4px; }
+.modal-scroll { max-height: calc(100vh - 190px); overflow: auto; }
+.choice-set { margin: 0; padding: 12px; border: 1px solid var(--line); border-radius: 9px; display: grid; gap: 11px; min-width: 0; }
+.choice-set legend { padding: 0 5px; color: #68736b; font-size: 9px; font-weight: 700; text-transform: uppercase; letter-spacing: .03em; }
+.segmented.wide { width: fit-content; }
+.segmented.wide button { font-size: 10px; padding: 5px 10px; }
+.field-grid.three { grid-template-columns: 1.6fr 1fr .6fr; }
+.tunnel-badge { display: inline-flex; align-items: center; gap: 5px; width: fit-content; border-radius: 99px; padding: 3px 7px; font-size: 8px; font-weight: 700; letter-spacing: .02em; background: #fff0d9; color: #925f17; white-space: nowrap; }
+.tunnel-badge i { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.tunnel-badge.connecting i { animation: tunnel-pulse 1.1s ease-in-out infinite; }
+.tunnel-badge.connected { background: #e6f1e8; color: #397149; }
+.tunnel-badge.down, .tunnel-badge.stopped { background: #fdeceb; color: #a5443d; }
+.tunnel-badge.direct { background: #eef1ee; color: #5d6a61; }
+@keyframes tunnel-pulse { 50% { opacity: .25; } }
+.workspace-bar .tunnel-badge { margin-left: 2px; }
+.connection-list { display: grid; gap: 8px; padding: 12px; }
+.connection-row { display: grid; grid-template-columns: 34px minmax(0, 1fr) minmax(150px, auto) auto; gap: 12px; align-items: center; border: 1px solid var(--line); border-radius: 8px; padding: 10px; }
+.connection-row strong, .connection-row > div > span, .connection-row > div > small { display: block; }
+.connection-row strong { font-size: 10px; }
+.connection-row > div > span, .connection-row > div > small { color: var(--muted); font-size: 8px; margin-top: 2px; overflow-wrap: anywhere; }
+.connection-route { display: grid; gap: 3px; justify-items: start; }
+.connection-route small { color: var(--muted); font-size: 8px; font-family: var(--font-geist-mono), monospace; }
+.connection-route .tunnel-error { max-width: 240px; color: #a5443d; font-family: inherit; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.connection-actions { display: flex; gap: 6px; }
+.connection-actions .secondary { margin: 0; height: 28px; padding: 0 10px; }
+.secondary.danger { color: #a5443d; }
+.secondary.danger:hover { background: #fdeceb; border-color: #f0cdc9; }
+.connection-empty { padding: 14px 15px; color: var(--muted); font-size: 9px; }
+.discovered-cluster.with-action { grid-template-columns: 34px 1fr auto auto; }
+.discovered-cluster.with-action .secondary { margin: 0; height: 28px; padding: 0 10px; }
+.linked-context { color: var(--green-dark); font-size: 9px; font-weight: 700; }
+@media (max-width: 760px) { .connection-row { grid-template-columns: 34px 1fr; } .connection-route, .connection-actions { grid-column: 2; } .field-grid.three { grid-template-columns: 1fr; } }
+
+/* ===================== Phones (≤760px) and touch terminal ===================== */
+.mobile-tabs, .mobile-menu-wrap, .term-mobile { display: none; }
+/* Touch screens get the terminal key bar at any width (tablets included). */
+@media (pointer: coarse) {
+  .term-mobile { display: flex; }
+}
+.term-mobile { flex-direction: column; gap: 6px; flex: 0 0 auto; padding: 7px 8px 8px; background: var(--terminal-head); border-top: 1px solid var(--terminal-line); }
+.term-chips, .term-keys { display: flex; gap: 5px; overflow-x: auto; scrollbar-width: none; -webkit-overflow-scrolling: touch; }
+.term-chips::-webkit-scrollbar, .term-keys::-webkit-scrollbar { display: none; }
+.term-chips button { flex: 0 0 auto; max-width: 70vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; border: 1px solid #ffffff1c; border-radius: 99px; background: #ffffff08; color: #b7c8bd; font-family: var(--font-geist-mono), monospace; font-size: 11px; padding: 6px 10px; cursor: pointer; }
+.term-keys button { flex: 0 0 auto; min-width: 40px; height: 36px; border: 1px solid #ffffff21; border-radius: 7px; background: #ffffff10; color: #eef4ef; font-family: var(--font-geist-mono), monospace; font-size: 13px; cursor: pointer; touch-action: manipulation; }
+.term-keys button:active, .term-chips button:active { background: var(--lime); color: #17211b; }
+.term-keys-gap { flex: 0 0 6px; }
+.term-composer { display: flex; align-items: center; gap: 6px; border: 1px solid #ffffff24; border-radius: 9px; background: #0000002e; padding: 3px 3px 3px 10px; }
+.term-composer > span { color: var(--lime); font-family: var(--font-geist-mono), monospace; font-size: 14px; }
+.term-composer input { flex: 1; min-width: 0; height: 38px; border: 0; outline: none; background: transparent; color: #f1f6f2; font-family: var(--font-geist-mono), monospace; font-size: 16px; }
+.term-composer input::placeholder { color: #6e8276; }
+.term-composer button { height: 38px; border: 0; border-radius: 7px; cursor: pointer; touch-action: manipulation; }
+.term-type-direct { width: 40px; background: #ffffff12; color: #cfdcd3; font-size: 18px; }
+.term-run { padding: 0 16px; background: var(--lime); color: #17211b; font-weight: 750; font-size: 14px; }
+
+@media (max-width: 760px) {
+  html, body { overscroll-behavior: none; }
+  /* iOS zooms the page into any field below 16px. */
+  input, select, textarea, .admin-search { font-size: 16px !important; }
+
+  /* Shell: exactly the visible viewport (it shrinks above the on-screen keyboard). */
+  .app { position: fixed; left: 0; right: 0; top: var(--app-top, 0px); height: var(--app-height, 100dvh); min-height: 0; grid-template: 52px minmax(0, 1fr) / minmax(0, 1fr); }
+  .topbar { gap: 8px; padding: 0 10px; }
+  .brand { width: auto; } .brand span:last-child { display: none; }
+  .cluster-select { min-width: 0; flex: 1; height: 38px; font-size: 14px; padding: 0 10px; }
+  .only-cluster { display: none; }
+  .topbar .top-actions { gap: 0; }
+  .topbar .top-actions > :not(.mobile-menu-wrap) { display: none !important; }
+  .mobile-menu-wrap { display: block; position: relative; }
+  .top-actions .mobile-menu-wrap .mobile-menu-trigger.icon-btn { display: grid; width: 40px; height: 38px; font-size: 18px; }
+  .mobile-menu-scrim { position: fixed; inset: 0; z-index: 60; border: 0; background: #13201940; }
+  .mobile-menu { position: absolute; z-index: 61; right: 0; top: 46px; width: min(300px, calc(100vw - 20px)); padding: 8px; border: 1px solid var(--line); border-radius: 13px; background: white; box-shadow: 0 18px 50px #17211b40; display: grid; gap: 2px; }
+  .mobile-menu > button, .mobile-menu-section > button { width: 100%; min-height: 46px; border: 0; border-radius: 9px; background: transparent; display: flex; align-items: center; gap: 10px; padding: 0 10px; font-size: 15px; text-align: left; cursor: pointer; }
+  .mobile-menu > button:active, .mobile-menu-section > button:active { background: var(--accent-soft); }
+  .mobile-menu-user { display: flex; align-items: center; gap: 10px; padding: 8px 10px 12px; border-bottom: 1px solid var(--line); margin-bottom: 4px; }
+  .mobile-menu-user span { min-width: 0; } .mobile-menu-user strong, .mobile-menu-user small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .mobile-menu-user strong { font-size: 14px; } .mobile-menu-user small { color: var(--muted); font-size: 12px; }
+  .mobile-menu-section { padding: 4px 0 6px; border-bottom: 1px solid #edf0ed; margin-bottom: 4px; }
+  .mobile-menu-section > small { display: block; padding: 4px 10px; color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .05em; }
+  .mobile-swatches { display: flex; gap: 10px; padding: 4px 10px; }
+  .mobile-swatches button { width: 40px; height: 40px; border: 1px solid var(--line); border-radius: 50%; background: white; display: grid; place-items: center; cursor: pointer; }
+  .mobile-swatches button.active { border-color: var(--green); box-shadow: 0 0 0 2px var(--accent-soft); }
+  .mobile-swatches .palette-swatch { width: 22px; height: 22px; }
+
+  .workspace-bar { height: 40px; padding: 0 10px; gap: 6px; overflow-x: auto; scrollbar-width: none; }
+  .workspace-bar::-webkit-scrollbar { display: none; }
+  .workspace-bar .crumb, .workspace-tools { display: none; }
+  .health { display: inline-flex; flex: 0 0 auto; font-size: 11px; }
+  .role-context { flex: 0 0 auto; max-width: 55vw; font-size: 11px; }
+
+  /* One tile at a time, full size; the bottom bar switches. Hidden tiles stay
+     mounted, so the terminal session survives switching. */
+  .workspace-grid, .workspace-grid[class*="layout-"] { display: flex !important; flex-direction: column; padding: 0; gap: 0; overflow: hidden; background: var(--panel); }
+  .workspace-grid .pane { display: none; flex: 1 1 auto; min-height: 0; border: 0; border-radius: 0; box-shadow: none; }
+  .workspace-grid .pane.mobile-active { display: flex; }
+  .pane.pane-collapsed { height: auto; min-height: 0; align-self: stretch; }
+  .pane-collapsed .pane-content { display: flex; }
+  .tile-drag, .pane-fold, .tile-move-controls, .pane-remove, .resize-handle { display: none !important; }
+  .pane-head { height: 46px; padding: 0 12px; gap: 8px; }
+  .pane-title { font-size: 15px; flex: 0 0 auto; }
+  .pane-subtitle { min-width: 0; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .pane-actions { min-width: 0; flex-shrink: 1; overflow-x: auto; scrollbar-width: none; }
+  .pane-actions::-webkit-scrollbar { display: none; }
+  .segmented button { font-size: 12px; padding: 6px 9px; white-space: nowrap; }
+  .tiny-btn { min-width: 34px; height: 32px; font-size: 14px; }
+  .shell-badge { display: none; }
+  .empty-workspace { padding: 30px 20px; }
+
+  .mobile-tabs { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); flex: 0 0 auto; border-top: 1px solid var(--line); background: #fbfcfa; padding-bottom: env(safe-area-inset-bottom); }
+  .mobile-tabs button { height: 56px; border: 0; background: transparent; display: grid; place-items: center; align-content: center; gap: 3px; color: #7b857d; cursor: pointer; touch-action: manipulation; }
+  .mobile-tabs button span { font-family: var(--font-geist-mono), monospace; font-size: 14px; font-weight: 800; line-height: 1; }
+  .mobile-tabs button small { font-size: 11px; font-weight: 600; }
+  .mobile-tabs button.active { color: var(--green-dark); box-shadow: inset 0 2px 0 var(--green); background: var(--accent-soft); }
+  /* While typing a command, give the terminal the whole screen. */
+  .app:has(.term-composer input:focus) .mobile-tabs, .app:has(.term-composer input:focus) .workspace-bar { display: none; }
+
+  /* Tile content, sized for fingers. */
+  .resource-summary { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .summary-item { padding: 10px 12px; } .summary-item strong { font-size: 18px; } .summary-item span { font-size: 11px; }
+  .table-head, .table-row { min-width: 0; grid-template-columns: minmax(0, 1.8fr) minmax(0, .9fr) minmax(0, .8fr) minmax(0, .45fr); gap: 8px; padding: 0 12px; }
+  .table-head { height: 32px; font-size: 10px; }
+  .table-row { min-height: 50px; font-size: 13px; }
+  .resource-name { white-space: nowrap; text-overflow: ellipsis; }
+  .event-filters { padding: 9px 12px; gap: 8px; }
+  .filter-chip { font-size: 13px; padding: 7px 14px; }
+  .event { grid-template-columns: 62px 8px minmax(0, 1fr); gap: 10px; padding: 12px; font-size: 12px; }
+  .flow-canvas { -webkit-overflow-scrolling: touch; }
+  .flow-node strong { font-size: 11px; } .flow-node span { font-size: 10px; }
+  .infra-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .infra-columns { grid-template-columns: 1fr; }
+  .terminal-tabs { display: none; }
+
+  .toast { left: 12px; right: 12px; bottom: calc(68px + env(safe-area-inset-bottom)); font-size: 13px; text-align: center; }
+
+  /* Administration: a normal scrolling page. */
+  .admin-app { min-height: 100dvh; }
+  .admin-topbar { height: 54px; padding: 0 10px; gap: 6px; }
+  .admin-topbar .avatar, .admin-topbar .palette-wrap { display: none; }
+  .admin-topbar .top-actions { gap: 6px; }
+  .admin-topbar .back-console { width: auto; height: 36px; padding: 0 11px; font-size: 13px; margin: 0; }
+  .admin-topbar .back-console::after { content: none; }
+  .admin-standalone, .admin-page { padding: 16px 12px calc(40px + env(safe-area-inset-bottom)); }
+  .admin-titlebar { flex-direction: column; align-items: stretch; }
+  .admin-titlebar h1 { font-size: 24px; } .admin-titlebar p { font-size: 14px; }
+  .admin-titlebar .primary { height: 44px; font-size: 14px; }
+  .stat-grid { grid-template-columns: 1fr 1fr; gap: 8px; }
+  .admin-fold summary { padding: 12px; gap: 10px; flex-wrap: wrap; }
+  .admin-fold summary div { flex: 1 1 200px; min-width: 0; }
+  .admin-fold summary div strong { font-size: 15px; } .admin-fold summary div span { font-size: 12px; }
+  .admin-card { overflow: hidden; }
+  .members-table { min-width: 0; }
+  .member-row.access.header { display: none; }
+  .member-row, .member-row.access { grid-template-columns: minmax(0, 1fr) auto; gap: 8px 10px; padding: 12px; font-size: 13px; }
+  .member-row.access > :first-child { grid-column: 1 / -1; }
+  .member-row.access .row-actions { grid-column: 1 / -1; justify-content: flex-start; }
+  .section-actions { flex-wrap: wrap; padding: 10px 12px; }
+  .section-actions .admin-search { flex: 1 1 100%; height: 42px; }
+  .section-actions .secondary, .vault-notice .primary { height: 40px; font-size: 13px; }
+  .vault-notice { flex-wrap: wrap; } .vault-notice .primary { margin-left: 0; width: 100%; }
+  .connection-row, .discovered-cluster.with-action { grid-template-columns: 34px minmax(0, 1fr); }
+  .connection-row > :nth-child(n+3), .discovered-cluster.with-action > :nth-child(n+3) { grid-column: 2; justify-self: start; }
+  .connection-actions .secondary, .discovered-cluster.with-action .secondary { height: 38px; font-size: 13px; padding: 0 14px; }
+  .connection-row strong, .discovered-cluster strong { font-size: 14px; }
+  .connection-row > div > span, .connection-row > div > small, .discovered-cluster span, .discovered-cluster small { font-size: 12px; }
+  .tunnel-badge { font-size: 11px; padding: 4px 9px; }
+  .connection-route small { font-size: 11px; }
+
+  /* Dialogs become bottom sheets. */
+  .modal-backdrop { place-items: end stretch; padding: 0; }
+  .modal, .modal-wide { width: 100%; max-height: calc(var(--app-height, 100dvh) - 24px); border-radius: 16px 16px 0 0; display: flex; flex-direction: column; }
+  .modal > form, .modal form.modal { display: flex; flex-direction: column; min-height: 0; }
+  .modal-body, .modal-scroll { max-height: none; min-height: 0; flex: 1 1 auto; overflow: auto; }
+  .modal-head h2 { font-size: 18px; } .modal-head p { font-size: 13px; }
+  .field label { font-size: 12px; } .field-hint { font-size: 12px; }
+  .segmented.wide { width: 100%; } .segmented.wide button { flex: 1; font-size: 13px; padding: 9px 6px; }
+  .modal-foot { padding: 10px 12px calc(10px + env(safe-area-inset-bottom)); }
+  .modal-foot button { flex: 1; height: 46px; font-size: 15px; }
+}
+@media (max-width: 760px) {
+  /* First-run setup and sign-in: readable sizes on a phone. */
+  .bootstrap-assurances strong { font-size: 12px; } .bootstrap-assurances small { font-size: 11px; }
+  .setup-heading p, .setup-form legend small, .redirect-hint, .setup-choice small, .google-guide-bar span { font-size: 11px; }
+  .setup-form legend span, .setup-choice strong, .google-guide-bar strong { font-size: 13px; }
+  .setup-form label { font-size: 11px; }
+  .setup-form input { height: 44px; }
+  .setup-submit { height: 50px; font-size: 15px; }
+  .signin-page p { font-size: 13px; } .signin-page a { height: 48px; font-size: 15px; }
+}

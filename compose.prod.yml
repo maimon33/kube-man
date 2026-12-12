@@ -15,7 +15,8 @@ services:
       - ./aws:/home/operator/.aws:ro
   kubeman-aws:
     image: "${ECR_REGISTRY:?}/kubeman:shell-${IMAGE_TAG:?}"
-    mem_limit: 128m
+    # Each SSM tunnel keeps an `aws ssm start-session` process (~70 MB) alive.
+    mem_limit: 384m
     volumes:
       - ./aws:/home/operator/.aws:ro
   kubeman-bootstrap:

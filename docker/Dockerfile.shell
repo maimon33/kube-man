@@ -1,4 +1,18 @@
 # syntax=docker/dockerfile:1.7
+
+# AWS ships session-manager-plugin only for glibc distributions, so build it for
+# Alpine from source (static, no cgo). Needed by `aws ssm start-session` for
+# SSM tunnels and by operators in the terminal.
+FROM golang:1.24-alpine AS session-manager-plugin
+ARG SESSION_MANAGER_PLUGIN_VERSION=1.2.896.0
+RUN apk add --no-cache git
+RUN git clone --depth 1 --branch "${SESSION_MANAGER_PLUGIN_VERSION}" https://github.com/aws/session-manager-plugin.git /src
+WORKDIR /src
+RUN mkdir -p build/private/src/github.com/aws/session-manager-plugin \
+  && cp -r src build/private/src/github.com/aws/session-manager-plugin/ \
+  && GOPATH=/src/build/private:/src/vendor GO111MODULE=off CGO_ENABLED=0 \
+     go build -ldflags "-s -w" -o /out/session-manager-plugin ./src/sessionmanagerplugin-main/main.go
+
 FROM alpine:3.22
 
 RUN apk add --no-cache \
@@ -6,11 +20,14 @@ RUN apk add --no-cache \
   grep helm iproute2 iputils jq kubectl less nano openssh-client procps sed \
   tar ttyd unzip vim yq zip
 
+COPY --from=session-manager-plugin /out/session-manager-plugin /usr/local/bin/session-manager-plugin
+
 RUN addgroup -g 1000 -S operator && adduser -u 1000 -S operator -G operator -s /bin/bash
 RUN mkdir -p /home/operator/.kubeman-bootstrap && chown operator:operator /home/operator/.kubeman-bootstrap
 COPY --chown=operator:operator docker/shell.bashrc /home/operator/.bashrc
 COPY --chmod=755 docker/start-context-shell.sh /usr/local/bin/kubeman-context-shell
 COPY --chmod=755 docker/aws-discovery-api.py /usr/local/bin/kubeman-aws-discovery
+COPY --chmod=644 docker/kubeman_connections.py /usr/local/bin/kubeman_connections.py
 COPY --chmod=755 docker/bootstrap-api.py /usr/local/bin/kubeman-bootstrap
 
 USER operator

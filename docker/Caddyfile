@@ -53,6 +53,34 @@
 		reverse_proxy kubeman-aws:7682
 	}
 
+	# Cluster connections (kubeconfig + tunnels). Listing and testing need
+	# clusters:view; creating, changing and removing need clusters:manage and,
+	# because they carry AWS keys / SSH keys, credentials:manage too.
+	# Anything else is refused before auth or proxy.
+	handle /_km/aws/connections* {
+		@read expression `{method} == "GET" && {path} == "/_km/aws/connections"`
+		@test expression `{method} == "POST" && {path} == "/_km/aws/connections/test"`
+		@write expression `{method} == "POST" && ({path} == "/_km/aws/connections" || {path} == "/_km/aws/connections/delete")`
+		@other expression `!(({method} == "GET" && {path} == "/_km/aws/connections") || ({method} == "POST" && ({path} == "/_km/aws/connections" || {path} == "/_km/aws/connections/test" || {path} == "/_km/aws/connections/delete")))`
+		route {
+			respond @other "Not found" 404
+			forward_auth @read kubeman-bootstrap:7683 {
+				uri /auth/check?permission=clusters:view
+			}
+			forward_auth @test kubeman-bootstrap:7683 {
+				uri /auth/check?permission=clusters:view
+			}
+			forward_auth @write kubeman-bootstrap:7683 {
+				uri /auth/check?permission=clusters:manage
+			}
+			forward_auth @write kubeman-bootstrap:7683 {
+				uri /auth/check?permission=credentials:manage
+			}
+			uri strip_prefix /_km/aws
+			reverse_proxy kubeman-aws:7682
+		}
+	}
+
 	# Anything else under /_km is not exposed.
 	handle /_km/* {
 		respond "Not found" 404

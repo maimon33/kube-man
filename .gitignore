@@ -43,3 +43,9 @@ next-env.d.ts
 /work/
 /artifacts/
 *.tsbuildinfo
+
+# python
+__pycache__/
+
+# Claude desktop app scratch folder
+/Claude outputs/

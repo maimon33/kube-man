@@ -1,0 +1,127 @@
+#!/usr/bin/env python3
+"""Stand-in for the AWS CLI used by tests/test_connections.py.
+
+Behaves like the few `aws` calls KubeMan makes. Credentials are checked the way
+the CLI resolves them (explicit --profile, then env keys, then AWS_PROFILE).
+Every call is appended to $FAKE_AWS_LOG as JSON.
+"""
+import configparser
+import json
+import os
+import socket
+import sys
+import threading
+
+BAD_KEY = "AKIABADBADBADBAD0000"
+
+
+def fail(message, code=254):
+    print(f"\nAn error occurred (UnrecognizedClientException): {message}", file=sys.stderr)
+    sys.exit(code)
+
+
+def option(args, name, default=None):
+    return args[args.index(name) + 1] if name in args else default
+
+
+def resolve_identity(args):
+    profile = option(args, "--profile")
+    if profile is None and os.environ.get("AWS_ACCESS_KEY_ID"):
+        key = os.environ["AWS_ACCESS_KEY_ID"]
+        if key == BAD_KEY:
+            fail("The security token included in the request is invalid.")
+        return f"keys:{key}"
+    profile = profile or os.environ.get("AWS_PROFILE") or "default"
+    credentials_file = os.environ.get("AWS_SHARED_CREDENTIALS_FILE")
+    if credentials_file:
+        parser = configparser.RawConfigParser()
+        parser.read(credentials_file)
+        if parser.has_section(profile):
+            key = parser.get(profile, "aws_access_key_id")
+            if key == BAD_KEY:
+                fail("The security token included in the request is invalid.")
+            return f"file:{profile}:{key}"
+    if profile in ("default", "ops", "maimon"):
+        return f"profile:{profile}"
+    fail(f"The config profile ({profile}) could not be found")
+
+
+def forward(listen_port, host, port):
+    """What session-manager-plugin does: listen on localhost and forward."""
+    server = socket.socket()
+    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    server.bind(("127.0.0.1", listen_port))
+    server.listen(16)
+    print(f"Port {listen_port} opened for sessionId kubeman-test.", flush=True)
+    print("Waiting for connections...", flush=True)
+
+    def pipe(a, b):
+        try:
+            while data := a.recv(65536):
+                b.sendall(data)
+        except OSError:
+            pass
+        finally:
+            a.close()
+            b.close()
+
+    while True:
+        client, _ = server.accept()
+        upstream = socket.create_connection((host, port))
+        threading.Thread(target=pipe, args=(client, upstream), daemon=True).start()
+        threading.Thread(target=pipe, args=(upstream, client), daemon=True).start()
+
+
+def main():
+    args = sys.argv[1:]
+    log = os.environ.get("FAKE_AWS_LOG")
+    if log:
+        with open(log, "a") as handle:
+            handle.write(json.dumps({"args": args, "profile": os.environ.get("AWS_PROFILE"),
+                                     "credentialsFile": os.environ.get("AWS_SHARED_CREDENTIALS_FILE"),
+                                     "accessKey": os.environ.get("AWS_ACCESS_KEY_ID")}) + "\n")
+    flags = {"--no-cli-pager"}
+    words, skip = [], False
+    for arg in args:
+        if skip:
+            skip = False
+        elif arg.startswith("--"):
+            skip = arg not in flags
+        else:
+            words.append(arg)
+    identity = resolve_identity(args)
+    region = option(args, "--region") or os.environ.get("AWS_REGION") or "us-east-1"
+    command = " ".join(words[:2])
+    if command == "sts get-caller-identity":
+        print(json.dumps({"Account": "123456789012", "Arn": f"arn:aws:iam::123456789012:user/{identity.split(':')[0]}", "UserId": "X"}))
+    elif command == "sts assume-role":
+        print(json.dumps({"Credentials": {"AccessKeyId": "ASIAASSUMEDROLE00001", "SecretAccessKey": "assumedsecretassumedsecret", "SessionToken": "assumed-token"}}))
+    elif command == "eks describe-cluster":
+        name = option(args, "--name")
+        if name == "missing":
+            fail("No cluster found for name: missing.", 254)
+        print(json.dumps({"cluster": {
+            "name": name, "arn": f"arn:aws:eks:{region}:123456789012:cluster/{name}",
+            "endpoint": os.environ.get("FAKE_EKS_ENDPOINT", f"https://ABC123.gr7.{region}.eks.amazonaws.com"),
+            "certificateAuthority": {"data": os.environ.get("FAKE_EKS_CA", "Q0FEQVRB")},
+            "status": "ACTIVE", "version": "1.31",
+            "resourcesVpcConfig": {"endpointPublicAccess": False, "endpointPrivateAccess": True},
+        }}))
+    elif command == "eks get-token":
+        cluster = option(args, "--cluster-name")
+        role = option(args, "--role-arn", "")
+        token = f"k8s-aws-v1.{cluster}.{identity}.{role}".replace("/", "_")
+        print(json.dumps({"kind": "ExecCredential", "apiVersion": "client.authentication.k8s.io/v1beta1", "spec": {},
+                          "status": {"expirationTimestamp": "2099-01-01T00:00:00Z", "token": token}}))
+    elif command == "ssm start-session":
+        parameters = json.loads(option(args, "--parameters"))
+        if option(args, "--document-name") != "AWS-StartPortForwardingSessionToRemoteHost":
+            fail("unexpected document")
+        target_host = os.environ.get("FAKE_SSM_FORWARD_TO", parameters["host"][0])
+        forward(int(parameters["localPortNumber"][0]), target_host, int(parameters["portNumber"][0]))
+    else:
+        fail(f"fake aws does not implement: {' '.join(args)}", 2)
+
+
+if __name__ == "__main__":
+    main()

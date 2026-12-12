@@ -1,13 +1,28 @@
 "use client";
 
-import { type CSSProperties, type DragEvent as ReactDragEvent, type FormEvent, type PointerEvent as ReactPointerEvent, useEffect, useMemo, useState } from "react";
+import { type CSSProperties, type DragEvent as ReactDragEvent, type FormEvent, type PointerEvent as ReactPointerEvent, type RefObject, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { ADMIN_PERMISSIONS, type User, api, can } from "./api";
 import { AuditPanel, InviteModal, RolesPanel, UsersPanel, useAccess } from "./AccessAdmin";
 
-type ModalType = "credential" | "bastion";
+type ModalType = "credential" | "connection";
 type PaneId = "resources" | "terminal" | "flow" | "events";
-type AwsCredentialInput = { profile: string; region: string; roleArn: string; accessKeyId: string; secretAccessKey: string; sessionToken: string };
+type AwsCredentialInput = { profile: string; region: string; roleArn: string; credentials: string };
+type TunnelMode = "none" | "ssm" | "ssh";
+type TunnelStatus = { state: "starting" | "connecting" | "up" | "down" | "error" | "stopped" | "unknown"; message?: string; since?: string; restarts?: number };
+/** One kubeconfig context managed by KubeMan (see docker/kubeman_connections.py). */
+type ClusterConnection = {
+  context: string; clusterName: string; region: string; auth: "profile" | "keys"; profile: string; roleArn: string;
+  tunnel: { mode: TunnelMode; target?: string; host?: string; user?: string; sshPort?: number; port?: number };
+  endpoint: string; status: string; version: string; endpointPublicAccess: boolean; endpointPrivateAccess: boolean;
+  identityArn: string; accountId: string; updatedAt: string; tunnelStatus?: TunnelStatus;
+};
+/** Prefill for the connection form: a discovered cluster, or an existing connection to edit. */
+type ConnectionDraft = { clusterName?: string; region?: string; existing?: ClusterConnection };
+type ConnectionInput = {
+  clusterName: string; region: string; context: string; profile: string; credentials: string; roleArn: string;
+  tunnel: { mode: TunnelMode; target?: string; host?: string; user?: string; sshPort?: string; privateKey?: string };
+};
 type AwsCluster = {
   name: string; region: string; status: string; version: string; platformVersion: string;
   endpoint: string; endpointIps: string[]; assignedRoleArn: string; assignedRoleName: string;
@@ -50,6 +65,8 @@ const credentials = [
 
 const exampleCluster = "production-us-east-1";
 
+const MOBILE_TILE_LABELS: Record<PaneId, string> = { resources: "Resources", terminal: "Terminal", flow: "Flow", events: "Events" };
+
 export default function ConsoleApp({ user }: { user: User }) {
   const [section, setSection] = useState<"workspace" | "admin">("workspace");
   const [chosenTiles, setVisibleTiles] = useState<PaneId[]>(["resources", "terminal", "flow", "events"]);
@@ -64,14 +81,27 @@ export default function ConsoleApp({ user }: { user: User }) {
   const [selectedNode, setSelectedNode] = useState("service");
   const [selectedCluster, setSelectedCluster] = useState(exampleCluster);
   const [awsClusters, setAwsClusters] = useState<AwsCluster[]>([]);
+  const [connections, setConnections] = useState<ClusterConnection[]>([]);
+  const [connectionDraft, setConnectionDraft] = useState<ConnectionDraft>({});
   const [shellBaseUrl, setShellBaseUrl] = useState("");
   const [shellRevision, setShellRevision] = useState(0);
   const [palette, setPalette] = useState("forest");
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [tileMenuOpen, setTileMenuOpen] = useState(false);
+  // Phones show one tile at a time, picked from the bottom bar (CSS decides the layout).
+  const [mobileTile, setMobileTile] = useState<PaneId>("terminal");
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const terminalFrame = useRef<HTMLIFrameElement>(null);
   const [draggedTile, setDraggedTile] = useState<PaneId | null>(null);
   const [modal, setModal] = useState<ModalType | null>(null);
-  const [toast, setToast] = useState("");
+  // A new object per message restarts the timer, so a newer toast is never cut short by an older one.
+  const [toastMessage, setToastMessage] = useState<{ text: string } | null>(null);
+  const toast = toastMessage?.text ?? "";
+  useEffect(() => {
+    if (!toastMessage) return;
+    const timer = window.setTimeout(() => setToastMessage(null), toastMessage.text.length > 90 ? 6000 : 2600);
+    return () => window.clearTimeout(timer);
+  }, [toastMessage]);
 
   const filteredEvents = useMemo(
     () => eventFilter === "All" ? events : events.filter((event) => event[1] === eventFilter.toLowerCase()),
@@ -90,18 +120,64 @@ export default function ConsoleApp({ user }: { user: User }) {
     }
     if (can(user, "terminal:use")) setShellBaseUrl("/_km/shell/");
     if (can(user, "clusters:view")) {
-      api<{ clusters?: AwsCluster[] }>("/_km/aws/clusters")
+      // Prefer a cluster with a kubeconfig context; keep any choice already made.
+      const choose = (name: string) => setSelectedCluster((current) => current === exampleCluster ? name : current);
+      api<{ connections?: ClusterConnection[] }>("/_km/aws/connections")
         .then((data) => {
-          const discovered = data.clusters ?? [];
-          setAwsClusters(discovered);
-          if (discovered.length) setSelectedCluster(discovered[0].name);
+          setConnections(data.connections ?? []);
+          if (data.connections?.length) choose(data.connections[0].context);
         })
-        .catch(() => undefined);
+        .catch(() => undefined)
+        .finally(() => api<{ clusters?: AwsCluster[] }>("/_km/aws/clusters")
+          .then((data) => {
+            const discovered = data.clusters ?? [];
+            setAwsClusters(discovered);
+            if (discovered.length) choose(discovered[0].name);
+          })
+          .catch(() => undefined));
     }
   }, [user]);
 
-  const clusterNames = awsClusters.length ? awsClusters.map((cluster) => cluster.name) : [exampleCluster];
-  const selectedClusterDetails = awsClusters.find((cluster) => cluster.name === selectedCluster);
+  const refreshConnections = useCallback(async () => {
+    const data = await api<{ connections?: ClusterConnection[] }>("/_km/aws/connections");
+    setConnections(data.connections ?? []);
+  }, []);
+
+  // Tunnel status changes on its own (connect, drop, reconnect); poll while it matters.
+  const tunnelsSettling = connections.some((item) => item.tunnel.mode !== "none" && item.tunnelStatus?.state !== "up");
+  useEffect(() => {
+    if (!can(user, "clusters:view") || (section !== "admin" && !tunnelsSettling)) return;
+    const timer = window.setInterval(() => { refreshConnections().catch(() => undefined); }, tunnelsSettling ? 3000 : 10000);
+    return () => window.clearInterval(timer);
+  }, [user, section, tunnelsSettling, refreshConnections]);
+
+  // Track the visible viewport, so the layout shrinks above the on-screen keyboard
+  // instead of the keyboard covering the terminal (used by the phone layout only).
+  useEffect(() => {
+    // Draw under the notch / home bar, and let the keyboard resize the layout (Android).
+    const meta = document.querySelector<HTMLMetaElement>('meta[name="viewport"]');
+    if (meta && !meta.content.includes("interactive-widget")) meta.content += ", viewport-fit=cover, interactive-widget=resizes-content";
+    const viewport = window.visualViewport;
+    if (!viewport) return;
+    const update = () => {
+      document.documentElement.style.setProperty("--app-height", `${Math.round(viewport.height)}px`);
+      document.documentElement.style.setProperty("--app-top", `${Math.round(viewport.offsetTop)}px`);
+    };
+    update();
+    viewport.addEventListener("resize", update);
+    viewport.addEventListener("scroll", update);
+    return () => { viewport.removeEventListener("resize", update); viewport.removeEventListener("scroll", update); };
+  }, []);
+
+  // Kubeconfig contexts first, then discovered clusters that have none yet.
+  const clusterNames = useMemo(() => {
+    const names = [...connections.map((item) => item.context), ...awsClusters.map((cluster) => cluster.name).filter((name) => !connections.some((item) => item.context === name))];
+    return names.length ? names : [exampleCluster];
+  }, [connections, awsClusters]);
+  const selectedConnection = connections.find((item) => item.context === selectedCluster);
+  const selectedClusterDetails = awsClusters.find((cluster) => selectedConnection
+    ? cluster.name === selectedConnection.clusterName && cluster.region === selectedConnection.region
+    : cluster.name === selectedCluster);
 
   const shellUrl = useMemo(() => shellBaseUrl
     ? `${shellBaseUrl}?arg=${encodeURIComponent(selectedCluster)}&r=${shellRevision}`
@@ -113,8 +189,7 @@ export default function ConsoleApp({ user }: { user: User }) {
   }
 
   function notify(message: string) {
-    setToast(message);
-    window.setTimeout(() => setToast(""), 2600);
+    setToastMessage({ text: message });
   }
 
   function choosePalette(nextPalette: string) {
@@ -199,29 +274,61 @@ export default function ConsoleApp({ user }: { user: User }) {
     window.addEventListener("pointerup", stop);
   }
 
-  async function modalDone(input?: AwsCredentialInput) {
-    if (modal === "credential" && input) {
-      const result = await api<{ clusters?: AwsCluster[] }>("/_km/aws/discover", { method: "POST", body: input });
-      const discovered = result.clusters ?? [];
-      setAwsClusters(discovered);
-      if (discovered.length) {
-        setSelectedCluster(discovered[0].name);
-        setShellRevision((revision) => revision + 1);
-      }
-      setModal(null);
-      notify(discovered.length ? `${discovered.length} EKS cluster${discovered.length === 1 ? "" : "s"} discovered` : "AWS connected — no EKS clusters found in this scope");
-      return;
+  async function discoveryDone(input: AwsCredentialInput) {
+    const result = await api<{ clusters?: AwsCluster[] }>("/_km/aws/discover", { method: "POST", body: input });
+    const discovered = result.clusters ?? [];
+    setAwsClusters(discovered);
+    if (discovered.length && !connections.length) {
+      setSelectedCluster(discovered[0].name);
+      setShellRevision((revision) => revision + 1);
     }
     setModal(null);
-    notify("Bastion tunnel profile saved");
+    notify(discovered.length ? `${discovered.length} EKS cluster${discovered.length === 1 ? "" : "s"} discovered` : "AWS connected — no EKS clusters found in this scope");
   }
+
+  async function connectionDone(input: ConnectionInput) {
+    const result = await api<{ connection: ClusterConnection; warnings?: string[] }>("/_km/aws/connections", { method: "POST", body: input });
+    await refreshConnections().catch(() => undefined);
+    setModal(null);
+    setSelectedCluster(result.connection.context);
+    setShellRevision((revision) => revision + 1);
+    notify(result.warnings?.[0] ?? `Kubeconfig context ${result.connection.context} ready${result.connection.tunnel.mode === "none" ? "" : ` · ${result.connection.tunnel.mode.toUpperCase()} tunnel starting`}`);
+  }
+
+  function openConnection(draft: ConnectionDraft) {
+    setConnectionDraft(draft);
+    setModal("connection");
+  }
+
+  async function removeConnection(item: ClusterConnection) {
+    if (!window.confirm(`Remove the kubeconfig context "${item.context}"${item.tunnel.mode === "none" ? "" : " and its tunnel"}? Stored keys for it are deleted.`)) return;
+    try {
+      await api("/_km/aws/connections/delete", { method: "POST", body: { context: item.context } });
+      await refreshConnections();
+      notify(`${item.context} removed`);
+    } catch (failure) { notify(failure instanceof Error ? failure.message : "Could not remove the connection"); }
+  }
+
+  async function testConnection(item: ClusterConnection) {
+    notify(`Testing ${item.context}…`);
+    try {
+      const result = await api<{ ok: boolean; version?: string; error?: string }>("/_km/aws/connections/test", { method: "POST", body: { context: item.context } });
+      notify(result.ok ? `${item.context}: Kubernetes API reachable · ${result.version}` : `${item.context}: ${result.error}`);
+    } catch (failure) { notify(failure instanceof Error ? failure.message : "Test failed"); }
+  }
+
+  const modalElement = modal === "credential"
+    ? <DiscoveryModal close={() => setModal(null)} submit={discoveryDone} />
+    : modal === "connection"
+      ? <ConnectionModal draft={connectionDraft} clusters={awsClusters} close={() => setModal(null)} submit={connectionDone} />
+      : null;
 
   if (section === "admin") {
     return (
       <div className="admin-app" data-palette={palette}>
         <AdminHeader signOut={signOut} user={user} palette={palette} paletteOpen={paletteOpen} setPaletteOpen={setPaletteOpen} choosePalette={choosePalette} onBack={() => setSection("workspace")} />
-        <AdminView user={user} cluster={selectedCluster} clusters={awsClusters} onCredential={() => setModal("credential")} onBastion={() => setModal("bastion")} notify={notify} />
-        {modal && <Modal type={modal} close={() => setModal(null)} submit={modalDone} />}
+        <AdminView user={user} clusters={awsClusters} connections={connections} onCredential={() => setModal("credential")} onConnection={openConnection} onRemove={removeConnection} onTest={testConnection} notify={notify} />
+        {modalElement}
         {toast && <div className="toast">✓&nbsp;&nbsp;{toast}</div>}
       </div>
     );
@@ -229,8 +336,9 @@ export default function ConsoleApp({ user }: { user: User }) {
 
   const gridStyle = { "--split-x": `${splitX}%`, "--split-y": `${splitY}%` } as CSSProperties;
   const layout = Math.max(1, visibleTiles.length);
+  const activeMobileTile = visibleTiles.includes(mobileTile) ? mobileTile : visibleTiles[0];
   const movementProps = (id: PaneId) => ({
-    position: visibleTiles.indexOf(id), total: visibleTiles.length, dragging: draggedTile === id,
+    position: visibleTiles.indexOf(id), total: visibleTiles.length, dragging: draggedTile === id, mobileActive: activeMobileTile === id,
     move: moveTile,
     dragStart: (event: ReactDragEvent<HTMLElement>) => {
       setDraggedTile(id);
@@ -256,8 +364,10 @@ export default function ConsoleApp({ user }: { user: User }) {
             notify(`Dashboard and terminal switched to ${event.target.value}`);
           }}>
             {clusterNames.map((cluster) => {
+              const connection = connections.find((item) => item.context === cluster);
               const details = awsClusters.find((item) => item.name === cluster);
-              return <option key={cluster} value={cluster}>{cluster}{details ? ` — ${details.assignedRoleName}` : ""}</option>;
+              const suffix = connection ? (connection.tunnel.mode === "none" ? "" : ` — via ${connection.tunnel.mode.toUpperCase()}`) : details ? " — no kubeconfig yet" : "";
+              return <option key={cluster} value={cluster}>{cluster}{suffix}</option>;
             })}
           </select>
           <span className="only-cluster">{clusterNames.length} cluster{clusterNames.length === 1 ? "" : "s"}</span>
@@ -269,6 +379,19 @@ export default function ConsoleApp({ user }: { user: User }) {
           <button className="icon-btn" aria-label="Help" onClick={() => notify("KubeMan help center will open here")}>?</button>
           <div className="avatar" title={user.email}>{initials(user.name)}</div>
           {ADMIN_PERMISSIONS.some((permission) => can(user, permission)) && <button className="admin-entry" onClick={() => setSection("admin")}>Admin</button>}<button className="admin-entry" onClick={signOut}>Sign out</button>
+          <div className="mobile-menu-wrap">
+            <button className="icon-btn mobile-menu-trigger" aria-label="Menu" aria-expanded={mobileMenuOpen} onClick={() => setMobileMenuOpen((open) => !open)}>☰</button>
+            {mobileMenuOpen && <>
+              <button className="mobile-menu-scrim" aria-label="Close menu" onClick={() => setMobileMenuOpen(false)} />
+              <div className="mobile-menu" role="menu">
+                <div className="mobile-menu-user"><div className="avatar">{initials(user.name)}</div><span><strong>{user.name}</strong><small>{user.email}</small></span></div>
+                {tileCatalog.some((tile) => !visibleTiles.includes(tile.id) && can(user, tile.permission)) && <div className="mobile-menu-section"><small>Add tile</small>{tileCatalog.filter((tile) => !visibleTiles.includes(tile.id) && can(user, tile.permission)).map((tile) => <button key={tile.id} role="menuitem" onClick={() => { addTile(tile.id); setMobileTile(tile.id); setMobileMenuOpen(false); }}><span className="widget-icon">{tile.icon}</span>{tile.name}</button>)}</div>}
+                <div className="mobile-menu-section"><small>Palette</small><div className="mobile-swatches">{["forest", "ocean", "ember", "violet"].map((value) => <button key={value} aria-label={value} className={palette === value ? "active" : ""} onClick={() => choosePalette(value)}><span className={`palette-swatch ${value}`} /></button>)}</div></div>
+                {ADMIN_PERMISSIONS.some((permission) => can(user, permission)) && <button role="menuitem" onClick={() => { setMobileMenuOpen(false); setSection("admin"); }}>Administration</button>}
+                <button role="menuitem" onClick={signOut}>Sign out</button>
+              </div>
+            </>}
+          </div>
         </div>
       </header>
 
@@ -276,7 +399,8 @@ export default function ConsoleApp({ user }: { user: User }) {
         <div className="workspace-bar">
           <span className="crumb"><strong>Operations workspace</strong></span>
           <span className="health"><i className="cluster-dot" /> {selectedClusterDetails?.status === "ACTIVE" || !selectedClusterDetails ? "Healthy" : selectedClusterDetails.status} {selectedClusterDetails ? `· EKS ${selectedClusterDetails.version}` : "· 24 nodes"}</span>
-          <span className="role-context" title={selectedClusterDetails?.assignedRoleArn ?? "Connect AWS credentials to discover the assigned role"}>Role: {selectedClusterDetails?.assignedRoleName ?? "not discovered"}</span>
+          <span className="role-context" title={selectedConnection?.identityArn ?? selectedClusterDetails?.assignedRoleArn ?? "Connect AWS credentials to discover the assigned role"}>Role: {selectedConnection ? iamLabel(selectedConnection.roleArn || selectedConnection.identityArn) : selectedClusterDetails?.assignedRoleName ?? "not discovered"}</span>
+          {selectedConnection && selectedConnection.tunnel.mode !== "none" && <TunnelBadge status={selectedConnection.tunnelStatus} mode={selectedConnection.tunnel.mode} />}
           <div className="workspace-tools">
             <div className="widget-picker">
               <button className="add-widget" aria-expanded={tileMenuOpen} onClick={() => setTileMenuOpen((open) => !open)}>＋ Add tile</button>
@@ -310,7 +434,8 @@ export default function ConsoleApp({ user }: { user: User }) {
           {visibleTiles.includes("terminal") &&
           <Pane {...movementProps("terminal")} id="terminal" title="Terminal" subtitle={<><i className="live-dot" /> live · {selectedCluster}</>} terminal collapsed={collapsed.has("terminal")} toggle={togglePane} remove={removeTile} actions={<><span className="shell-badge">non-root</span><button className="tiny-btn" onClick={() => setShellRevision((revision) => revision + 1)}>↻</button></>}>
             <div className="terminal-tabs"><span className="term-tab active">bash</span><span className="term-tool">kubectl</span><span className="term-tool">helm</span><span className="term-tool">aws</span></div>
-            <div className="terminal-live">{shellUrl ? <iframe className="terminal-frame" src={shellUrl} title="KubeMan live Bash terminal" allow="clipboard-read; clipboard-write" /> : <div className="terminal-loading">Connecting to shell…</div>}</div>
+            <div className="terminal-live">{shellUrl ? <iframe ref={terminalFrame} className="terminal-frame" src={shellUrl} title="KubeMan live Bash terminal" allow="clipboard-read; clipboard-write" /> : <div className="terminal-loading">Connecting to shell…</div>}</div>
+            {shellUrl && <TouchTerminalBar frame={terminalFrame} revision={`${selectedCluster}:${shellRevision}`} notify={notify} />}
           </Pane>}
 
           {visibleTiles.includes("flow") &&
@@ -328,16 +453,120 @@ export default function ConsoleApp({ user }: { user: User }) {
           {(layout > 2 || (layout === 2 && splitDirection === "vertical")) && <button className="resize-handle resize-x" aria-label="Resize columns" onPointerDown={(event) => startResize("x", event)}><span /></button>}
           {(layout === 4 || layout === 3 || (layout === 2 && splitDirection === "horizontal")) && <button className={`resize-handle resize-y ${layout === 3 ? "right-only" : ""}`} aria-label="Resize rows" onPointerDown={(event) => startResize("y", event)}><span /></button>}
         </div>
+        {visibleTiles.length > 0 && <nav className="mobile-tabs" aria-label="Workspace tiles">{visibleTiles.map((id) => {
+          const tile = tileCatalog.find((item) => item.id === id);
+          return <button key={id} className={activeMobileTile === id ? "active" : ""} aria-current={activeMobileTile === id ? "page" : undefined} onClick={() => setMobileTile(id)}><span>{tile?.icon}</span><small>{MOBILE_TILE_LABELS[id]}</small></button>;
+        })}</nav>}
       </main>
 
-      {modal && <Modal type={modal} close={() => setModal(null)} submit={modalDone} />}
+      {modalElement}
       {toast && <div className="toast">✓&nbsp;&nbsp;{toast}</div>}
     </div>
   );
 }
 
-function Pane({ id, title, subtitle, collapsed, toggle, remove, actions, terminal, children, position, total, dragging, move, dragStart, dragEnd, drop }: { id: PaneId; title: string; subtitle: React.ReactNode; collapsed: boolean; toggle: (id: PaneId) => void; remove: (id: PaneId) => void; actions: React.ReactNode; terminal?: boolean; children: React.ReactNode; position: number; total: number; dragging: boolean; move: (id: PaneId, change: -1 | 1) => void; dragStart: (event: ReactDragEvent<HTMLElement>) => void; dragEnd: () => void; drop: () => void }) {
-  return <section style={{ order: position }} className={`pane pane-position-${position} ${terminal ? "terminal-pane" : ""} ${collapsed ? "pane-collapsed" : ""} ${dragging ? "pane-dragging" : ""}`} onDragOver={(event) => { event.preventDefault(); event.dataTransfer.dropEffect = "move"; }} onDrop={(event) => { event.preventDefault(); drop(); }}><div className="pane-head"><span className="tile-drag" draggable onDragStart={dragStart} onDragEnd={dragEnd} role="button" tabIndex={0} aria-label={`Drag ${title} tile to a new position`} title="Drag to move tile">⠿</span><button className="pane-fold" onClick={() => toggle(id)} aria-label={`${collapsed ? "Expand" : "Collapse"} ${title}`}>{collapsed ? "›" : "⌄"}</button><span className="pane-title">{title}</span><span className="pane-subtitle">{subtitle}</span><div className="pane-actions"><span className="tile-move-controls"><button disabled={position <= 0} onClick={() => move(id, -1)} aria-label={`Move ${title} to previous position`} title="Move to previous position">←</button><button disabled={position >= total - 1} onClick={() => move(id, 1)} aria-label={`Move ${title} to next position`} title="Move to next position">→</button></span>{actions}<button className="tiny-btn pane-remove" onClick={() => remove(id)} aria-label={`Remove ${title} tile`}>×</button></div></div><div className="pane-content">{children}</div></section>;
+function Pane({ id, title, subtitle, collapsed, toggle, remove, actions, terminal, children, position, total, dragging, mobileActive, move, dragStart, dragEnd, drop }: { id: PaneId; title: string; subtitle: React.ReactNode; collapsed: boolean; toggle: (id: PaneId) => void; remove: (id: PaneId) => void; actions: React.ReactNode; terminal?: boolean; children: React.ReactNode; position: number; total: number; dragging: boolean; mobileActive: boolean; move: (id: PaneId, change: -1 | 1) => void; dragStart: (event: ReactDragEvent<HTMLElement>) => void; dragEnd: () => void; drop: () => void }) {
+  return <section style={{ order: position }} className={`pane pane-position-${position} ${terminal ? "terminal-pane" : ""} ${collapsed ? "pane-collapsed" : ""} ${dragging ? "pane-dragging" : ""} ${mobileActive ? "mobile-active" : ""}`} onDragOver={(event) => { event.preventDefault(); event.dataTransfer.dropEffect = "move"; }} onDrop={(event) => { event.preventDefault(); drop(); }}><div className="pane-head"><span className="tile-drag" draggable onDragStart={dragStart} onDragEnd={dragEnd} role="button" tabIndex={0} aria-label={`Drag ${title} tile to a new position`} title="Drag to move tile">⠿</span><button className="pane-fold" onClick={() => toggle(id)} aria-label={`${collapsed ? "Expand" : "Collapse"} ${title}`}>{collapsed ? "›" : "⌄"}</button><span className="pane-title">{title}</span><span className="pane-subtitle">{subtitle}</span><div className="pane-actions"><span className="tile-move-controls"><button disabled={position <= 0} onClick={() => move(id, -1)} aria-label={`Move ${title} to previous position`} title="Move to previous position">←</button><button disabled={position >= total - 1} onClick={() => move(id, 1)} aria-label={`Move ${title} to next position`} title="Move to next position">→</button></span>{actions}<button className="tiny-btn pane-remove" onClick={() => remove(id)} aria-label={`Remove ${title} tile`}>×</button></div></div><div className="pane-content">{children}</div></section>;
+}
+
+/** The xterm.js instance ttyd exposes as window.term inside the (same-origin) terminal iframe. */
+type TtydTerminal = {
+  input?: (data: string, wasUserInput?: boolean) => void;
+  _core?: { coreService?: { triggerDataEvent: (data: string, wasUserInput?: boolean) => void } };
+  options: { fontSize?: number };
+  focus: () => void;
+  fit?: () => void;
+};
+
+function terminalIn(frame: RefObject<HTMLIFrameElement | null>): TtydTerminal | null {
+  try { return (frame.current?.contentWindow as unknown as { term?: TtydTerminal } | null)?.term ?? null; } catch { return null; }
+}
+
+/** Send keystrokes to the shell as if typed (xterm >= 5.4 has input(); older ttyd builds only the internal hook). */
+function typeIntoTerminal(frame: RefObject<HTMLIFrameElement | null>, data: string) {
+  const term = terminalIn(frame);
+  if (typeof term?.input === "function") term.input(data, true);
+  else if (term?._core?.coreService) term._core.coreService.triggerDataEvent(data, true);
+  else return false;
+  return true;
+}
+
+const TERMINAL_KEYS: [string, string, string][] = [
+  ["Esc", "\x1b", "Escape"], ["Tab", "\t", "Tab (completion)"], ["^C", "\x03", "Ctrl+C (interrupt)"], ["^D", "\x04", "Ctrl+D (exit / end of input)"],
+  ["^L", "\x0c", "Ctrl+L (clear screen)"], ["^R", "\x12", "Ctrl+R (search history)"], ["↑", "\x1b[A", "Up / previous command"], ["↓", "\x1b[B", "Down / next command"],
+  ["←", "\x1b[D", "Left"], ["→", "\x1b[C", "Right"], ["|", "|", "Pipe"], ["~", "~", "Tilde"], ["-", "-", "Dash"], ["/", "/", "Slash"],
+];
+const TERMINAL_SNIPPETS = [
+  "k get pods -A", "k get nodes -o wide", "k get events -A --sort-by=.lastTimestamp | tail -20", "k get deploy -A",
+  "k top pods -A", "k logs --tail=100 -f ", "k describe pod ", "k config get-contexts",
+];
+const HISTORY_KEY = "kubeman-term-history";
+const FONT_KEY = "kubeman-term-font";
+
+function readHistory(): string[] {
+  try { const saved = JSON.parse(window.localStorage.getItem(HISTORY_KEY) ?? "[]"); return Array.isArray(saved) ? saved.filter((item) => typeof item === "string").slice(0, 12) : []; } catch { return []; }
+}
+
+/**
+ * Touch mode for the terminal (shown on phones and other touch screens by CSS):
+ * a native command field (no autocorrect, no zoom, proper Enter) plus the keys
+ * phone keyboards lack. Typed text goes to the shell line first, then the key,
+ * so Tab completes and Run executes exactly what a keyboard would.
+ */
+function TouchTerminalBar({ frame, revision, notify }: { frame: RefObject<HTMLIFrameElement | null>; revision: string; notify: (message: string) => void }) {
+  const [text, setText] = useState("");
+  const [history, setHistory] = useState<string[]>(() => typeof window === "undefined" ? [] : readHistory());
+  const input = useRef<HTMLInputElement>(null);
+
+  // Apply the saved (or phone default) font size whenever the shell (re)loads.
+  useEffect(() => {
+    let saved = 0;
+    try { saved = Number(window.localStorage.getItem(FONT_KEY)) || 0; } catch { /* Storage unavailable. */ }
+    // Phones default to a smaller font: ~60 columns instead of ~50 on a 390px screen.
+    if (!saved && window.matchMedia("(max-width: 760px)").matches) saved = 11;
+    if (!saved) return;
+    let tries = 0;
+    const timer = window.setInterval(() => {
+      const term = terminalIn(frame);
+      if (term || ++tries > 40) window.clearInterval(timer);
+      if (term) { term.options.fontSize = saved; term.fit?.(); }
+    }, 250);
+    return () => window.clearInterval(timer);
+  }, [frame, revision]);
+
+  function send(key: string) {
+    const command = text;
+    if (!typeIntoTerminal(frame, command + key)) { notify("The terminal is still connecting"); return; }
+    setText("");
+    if (key === "\r" && command.trim()) {
+      const next = [command.trim(), ...history.filter((item) => item !== command.trim())].slice(0, 12);
+      setHistory(next);
+      try { window.localStorage.setItem(HISTORY_KEY, JSON.stringify(next)); } catch { /* Storage unavailable. */ }
+    }
+  }
+
+  function zoom(change: number) {
+    const term = terminalIn(frame);
+    if (!term) { notify("The terminal is still connecting"); return; }
+    const size = Math.max(9, Math.min(22, (term.options.fontSize ?? 13) + change));
+    term.options.fontSize = size;
+    term.fit?.();
+    try { window.localStorage.setItem(FONT_KEY, String(size)); } catch { /* Storage unavailable. */ }
+  }
+
+  const chips = [...history.slice(0, 4), ...TERMINAL_SNIPPETS.filter((item) => !history.slice(0, 4).includes(item))].slice(0, 10);
+  // Keep the phone keyboard open (and the layout still) while tapping keys and Run.
+  const keep = (event: ReactPointerEvent) => event.preventDefault();
+  return <div className="term-mobile">
+    <div className="term-chips" aria-label="Command suggestions">{chips.map((chip) => <button key={chip} type="button" onPointerDown={keep} onClick={() => { setText(chip); input.current?.focus(); }}>{chip}</button>)}</div>
+    <div className="term-keys" role="toolbar" aria-label="Terminal keys">{TERMINAL_KEYS.map(([label, data, title]) => <button key={label} type="button" title={title} aria-label={title} onPointerDown={keep} onClick={() => send(data)}>{label}</button>)}<span className="term-keys-gap" /><button type="button" title="Smaller text" aria-label="Smaller text" onPointerDown={keep} onClick={() => zoom(-1)}>A−</button><button type="button" title="Larger text" aria-label="Larger text" onPointerDown={keep} onClick={() => zoom(1)}>A+</button></div>
+    <form className="term-composer" onSubmit={(event) => { event.preventDefault(); send("\r"); }}>
+      <span aria-hidden="true">$</span>
+      <input ref={input} value={text} onChange={(event) => setText(event.target.value)} placeholder="Type a command…" aria-label="Command" autoCapitalize="off" autoCorrect="off" autoComplete="off" spellCheck={false} enterKeyHint="send" />
+      <button type="button" className="term-type-direct" title="Type directly in the terminal (for vim, less, prompts)" aria-label="Type directly in the terminal" onClick={() => terminalIn(frame)?.focus()}>⌨</button>
+      <button type="submit" className="term-run" onPointerDown={keep}>Run</button>
+    </form>
+  </div>;
 }
 
 function PaletteControl({ palette, open, setOpen, choose }: { palette: string; open: boolean; setOpen: (open: boolean) => void; choose: (palette: string) => void }) {
@@ -345,7 +574,7 @@ function PaletteControl({ palette, open, setOpen, choose }: { palette: string; o
 }
 
 function AdminHeader({ user, palette, paletteOpen, setPaletteOpen, choosePalette, onBack, signOut }: { user: User; signOut: () => void; palette: string; paletteOpen: boolean; setPaletteOpen: (open: boolean) => void; choosePalette: (palette: string) => void; onBack: () => void }) {
-  return <header className="admin-topbar"><div className="brand"><div className="brand-mark">KM</div><span>KubeMan</span></div><span className="admin-divider"/><strong className="admin-product">Administration</strong><div className="top-actions"><PaletteControl palette={palette} open={paletteOpen} setOpen={setPaletteOpen} choose={choosePalette}/><div className="avatar" title={user.email}>{initials(user.name)}</div><button className="secondary back-console" onClick={signOut}>Sign out</button><button className="secondary back-console" onClick={onBack}>← Kubernetes console</button></div></header>;
+  return <header className="admin-topbar"><div className="brand"><div className="brand-mark">KM</div><span>KubeMan</span></div><span className="admin-divider"/><strong className="admin-product">Administration</strong><div className="top-actions"><PaletteControl palette={palette} open={paletteOpen} setOpen={setPaletteOpen} choose={choosePalette}/><div className="avatar" title={user.email}>{initials(user.name)}</div><button className="secondary back-console admin-signout" onClick={signOut}>Sign out</button><button className="secondary back-console" onClick={onBack}>← Kubernetes console</button></div></header>;
 }
 
 function AwsInfrastructure({ cluster, openAdmin }: { cluster?: AwsCluster; openAdmin: () => void }) {
@@ -359,18 +588,19 @@ function AwsInfrastructure({ cluster, openAdmin }: { cluster?: AwsCluster; openA
 
 function InfraMetric({ label, value, detail }: { label: string; value: string; detail: string }) { return <div><span>{label}</span><strong>{value}</strong><small>{detail}</small></div>; }
 
-function AdminView({ user, cluster, clusters, onCredential, onBastion, notify }: { user: User; cluster: string; clusters: AwsCluster[]; onCredential: () => void; onBastion: () => void; notify: (message: string) => void }) {
+function AdminView({ user, clusters, connections, onCredential, onConnection, onRemove, onTest, notify }: { user: User; clusters: AwsCluster[]; connections: ClusterConnection[]; onCredential: () => void; onConnection: (draft: ConnectionDraft) => void; onRemove: (item: ClusterConnection) => void; onTest: (item: ClusterConnection) => void; notify: (message: string) => void }) {
   const access = useAccess(user);
   const [inviteOpen, setInviteOpen] = useState(false);
   const canCredentials = can(user, "credentials:manage");
-  const canClusters = can(user, "clusters:manage");
+  // Connections hold AWS / SSH keys, so they need both (the gateway checks the same).
+  const canConnections = canCredentials && can(user, "clusters:manage");
   const admins = access.members.filter((member) => member.roleId === "admin" && member.status === "active").length;
   return <main className="admin-page admin-standalone"><div className="admin-titlebar"><div><span className="admin-kicker">Organization controls</span><h1>Workspace administration</h1><p>Identity, credentials, retention, and storage—separate from day-to-day cluster operations.</p></div>{can(user, "users:manage") && <button className="primary" onClick={() => setInviteOpen(true)}>+ Invite member</button>}</div><div className="stat-grid admin-stats"><div className="stat-card"><span>Active members</span><strong>{can(user, "users:view") ? access.members.filter((member) => member.status === "active").length : "—"}</strong><small>{can(user, "users:view") ? `${admins} administrator${admins === 1 ? "" : "s"} · ${access.members.filter((member) => member.status === "invited").length} invited` : "Not permitted to view"}</small></div><div className="stat-card"><span>Discovered EKS clusters</span><strong>{clusters.length}</strong><small>{clusters.length ? `${new Set(clusters.map((item) => item.accountId)).size} AWS account${new Set(clusters.map((item) => item.accountId)).size === 1 ? "" : "s"}` : "Connect AWS to discover"}</small></div><div className="stat-card"><span>Encrypted storage</span><strong>2.4 GB</strong><small>Healthy</small></div><div className="stat-card"><span>Audit retention</span><strong>90 days</strong><small>1,284 events</small></div></div><div className="admin-sections">
     {can(user, "users:view") && <UsersPanel user={user} access={access} notify={notify} invite={() => setInviteOpen(true)} />}
     {can(user, "users:view") && <RolesPanel user={user} access={access} notify={notify} />}
     {can(user, "audit:view") && <AuditPanel />}
-    <details className="admin-card admin-fold" open><summary><div><strong>AWS credential vault & EKS discovery</strong><span>Connect a mounted profile or temporary credentials, then pull clusters and infrastructure</span></div><b>{clusters.length ? `${clusters.length} clusters` : "Not connected"}</b></summary><div className="admin-card-body"><div className="vault-notice"><span>◆</span><div><strong>Discover without storing raw secret values</strong><p>Access keys are used only for the discovery request. Cluster details and the assigned role are saved persistently.</p></div>{canCredentials && <button className="primary" onClick={onCredential}>{clusters.length ? "Refresh discovery" : "+ Connect & discover"}</button>}</div>{clusters.length ? <div className="discovered-clusters">{clusters.map((item) => <div className="discovered-cluster" key={`${item.region}:${item.name}`}><div className="credential-icon">EKS</div><div><strong>{item.name}</strong><span>{item.region} · Kubernetes {item.version} · {item.vpc.VpcId}</span><small title={item.assignedRoleArn}>Role: {item.assignedRoleName}</small></div><em className="healthy">{item.status}</em></div>)}</div> : <div className="credential-grid">{credentials.slice(0, 1).map(([name,type,account,status,rotated]) => <div className="credential-card muted-card" key={name}><div className="credential-icon">AWS</div><div><strong>Example: {name}</strong><span>{type} · account {account}</span><small>Connect credentials to replace this example</small></div><em className="healthy">{status}</em><button className="tiny-btn">•••</button></div>)}</div>}</div></details>
-    <details className="admin-card admin-fold"><summary><div><strong>EKS connectivity</strong><span>Bastion and AWS Systems Manager tunnels for private Kubernetes API endpoints</span></div><b>No tunnel configured</b></summary><div className="admin-card-body"><div className="bastion-layout"><div className="bastion-visual"><span className="bastion-node">KM</span><i/><span className="bastion-node gateway">SSH</span><i/><span className="bastion-node eks">EKS</span></div><div className="bastion-copy"><strong>Connect {cluster} through a private path</strong><p>Create an SSH local-forward or Session Manager tunnel. KubeMan keeps the key or AWS profile as an encrypted reference and applies the EKS TLS server name automatically.</p><div className="bastion-features"><span>✓ SSH bastion</span><span>✓ SSM Session Manager</span><span>✓ Automatic reconnect</span><span>✓ Health checks</span></div></div><div className="bastion-actions">{canClusters && <button className="primary" onClick={onBastion}>+ Add bastion tunnel</button>}<button className="secondary" onClick={() => notify("No tunnel profile to test yet")}>Test connection</button></div></div></div></details>
+    <details className="admin-card admin-fold" open><summary><div><strong>AWS credential vault & EKS discovery</strong><span>Connect a mounted profile or temporary credentials, then pull clusters and infrastructure</span></div><b>{clusters.length ? `${clusters.length} clusters` : "Not connected"}</b></summary><div className="admin-card-body"><div className="vault-notice"><span>◆</span><div><strong>Discover without storing raw secret values</strong><p>Access keys are used only for the discovery request. Cluster details and the assigned role are saved persistently.</p></div>{canCredentials && <button className="primary" onClick={onCredential}>{clusters.length ? "Refresh discovery" : "+ Connect & discover"}</button>}</div>{clusters.length ? <div className="discovered-clusters">{clusters.map((item) => { const linked = connections.find((connection) => connection.clusterName === item.name && connection.region === item.region); return <div className="discovered-cluster with-action" key={`${item.region}:${item.name}`}><div className="credential-icon">EKS</div><div><strong>{item.name}</strong><span>{item.region} · Kubernetes {item.version} · {item.vpc.VpcId} · {item.endpointPublicAccess ? "public" : "private"} endpoint</span><small title={item.assignedRoleArn}>Role: {item.assignedRoleName}</small></div><em className="healthy">{item.status}</em>{linked ? <span className="linked-context" title="Kubeconfig context">⎈ {linked.context}</span> : canConnections ? <button className="secondary" onClick={() => onConnection({ clusterName: item.name, region: item.region })}>Get kubeconfig</button> : <span />}</div>; })}</div> : <div className="credential-grid">{credentials.slice(0, 1).map(([name,type,account,status,rotated]) => <div className="credential-card muted-card" key={name}><div className="credential-icon">AWS</div><div><strong>Example: {name}</strong><span>{type} · account {account}</span><small>Connect credentials to replace this example</small></div><em className="healthy">{status}</em><button className="tiny-btn">•••</button></div>)}</div>}</div></details>
+    <ConnectionsPanel connections={connections} canManage={canConnections} onAdd={() => onConnection({})} onEdit={(item) => onConnection({ existing: item })} onRemove={onRemove} onTest={onTest} />
     <details className="admin-card admin-fold"><summary><div><strong>Storage & persistence</strong><span>Application state, terminal homes, kubeconfigs, backups, and retention</span></div><b>All systems healthy</b></summary><div className="admin-card-body"><div className="storage-grid"><StorageRow name="Workspace database" detail="Users, roles, saved views, and audit metadata" value="48 MB" status="Encrypted"/><StorageRow name="Terminal home volumes" detail="Shell profiles, history, and user workspace files" value="1.8 GB" status="Persistent"/><StorageRow name="Kubeconfig references" detail="Read-only mounts and encrypted connection metadata" value="8 files" status="Protected"/><StorageRow name="Audit archive" detail="Immutable activity records · 90-day retention" value="612 MB" status="Backed up"/></div><div className="storage-foot"><span>Last backup completed today at 03:20 · next scheduled in 15 hours</span><button className="secondary" onClick={() => notify("Storage integrity check queued")}>Run integrity check</button></div></div></details>
   </div>{inviteOpen && <InviteModal access={access} close={() => setInviteOpen(false)} done={(message) => { setInviteOpen(false); notify(message); }} />}</main>;
 }
@@ -379,26 +609,106 @@ function StorageRow({ name, detail, value, status }: { name: string; detail: str
   return <div className="storage-row"><span className="storage-icon">▤</span><div><strong>{name}</strong><span>{detail}</span></div><b>{value}</b><em>{status}</em><button className="tiny-btn">•••</button></div>;
 }
 
-function Modal({ type, close, submit }: { type: ModalType; close: () => void; submit: (input?: AwsCredentialInput) => Promise<void> | void }) {
-  const bastion = type === "bastion";
-  const credential = type === "credential";
+const CREDENTIALS_PLACEHOLDER = `Paste any of:
+export AWS_ACCESS_KEY_ID="ASIA…"
+export AWS_SECRET_ACCESS_KEY="…"
+export AWS_SESSION_TOKEN="…"
+
+— or a credentials block (aws_access_key_id = …), or JSON from aws sts assume-role`;
+
+function ModalShell({ title, description, busy, busyLabel, submitLabel, error, close, onSubmit, children }: { title: string; description: string; busy: boolean; busyLabel: string; submitLabel: string; error: string; close: () => void; onSubmit: (event: FormEvent<HTMLFormElement>) => void; children: React.ReactNode }) {
+  return <div className="modal-backdrop" onMouseDown={(event) => event.target === event.currentTarget && !busy && close()}><form className="modal modal-wide" role="dialog" aria-modal="true" aria-label={title} onSubmit={onSubmit}><div className="modal-head"><div><h2>{title}</h2><p>{description}</p></div><button type="button" className="close" onClick={close} aria-label="Close">×</button></div><div className="modal-body modal-scroll">{children}{error && <div className="modal-error" role="alert">{error}</div>}</div><div className="modal-foot"><button type="button" className="secondary" onClick={close} disabled={busy}>Cancel</button><button type="submit" className="primary" disabled={busy}>{busy ? busyLabel : submitLabel}</button></div></form></div>;
+}
+
+function useSubmit<T>(submit: (input: T) => Promise<void>) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const title = bastion ? "Add bastion tunnel" : "Add AWS credentials";
-  const description = bastion ? "Create a protected route to the private EKS Kubernetes API." : "Validate AWS access, discover EKS clusters, and save their infrastructure and assigned role.";
-  async function handleSubmit(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    const form = new FormData(event.currentTarget);
-    const input = credential ? {
-      profile: String(form.get("profile") ?? ""), region: String(form.get("region") ?? "us-east-1"),
-      roleArn: String(form.get("roleArn") ?? ""), accessKeyId: String(form.get("accessKeyId") ?? ""),
-      secretAccessKey: String(form.get("secretAccessKey") ?? ""), sessionToken: String(form.get("sessionToken") ?? ""),
-    } : undefined;
+  async function run(input: T) {
     setBusy(true); setError("");
     try { await submit(input); } catch (failure) { setError(failure instanceof Error ? failure.message : "Request failed"); setBusy(false); }
   }
-  return <div className="modal-backdrop" onMouseDown={(event) => event.target === event.currentTarget && close()}><form className={`modal ${bastion || credential ? "modal-wide" : ""}`} role="dialog" aria-modal="true" aria-label={title} onSubmit={handleSubmit}><div className="modal-head"><div><h2>{title}</h2><p>{description}</p></div><button type="button" className="close" onClick={close}>×</button></div><div className="modal-body">{bastion ? <><div className="field-grid"><Field label="Tunnel name"><input defaultValue="production-eks-bastion"/></Field><Field label="Tunnel method"><select defaultValue="SSH local forward"><option>SSH local forward</option><option>AWS SSM Session Manager</option></select></Field></div><Field label="Private EKS endpoint"><input placeholder="https://ABCDEF.gr7.us-east-1.eks.amazonaws.com"/></Field><div className="field-grid"><Field label="Bastion host"><input placeholder="bastion.internal.example.com"/></Field><Field label="SSH port"><input defaultValue="22" inputMode="numeric"/></Field></div><div className="field-grid"><Field label="SSH user"><input defaultValue="ec2-user"/></Field><Field label="Authentication reference"><select defaultValue="Mounted SSH agent"><option>Mounted SSH agent</option><option>Encrypted private key</option><option>AWS credential profile</option></select></Field></div><div className="field-grid"><Field label="Local port"><input defaultValue="6443" inputMode="numeric"/></Field><Field label="TLS server name"><input placeholder="ABCDEF.gr7.us-east-1.eks.amazonaws.com"/></Field></div><label className="check-row"><input type="checkbox" defaultChecked/><span>Automatically reconnect and health-check this tunnel</span></label></> : <><div className="discovery-note"><strong>Use a mounted profile or temporary access keys</strong><span>Leave access keys empty to use the selected profile from your Mac. Raw keys are never written to disk.</span></div><div className="field-grid"><Field label="Mounted AWS profile"><input name="profile" defaultValue="default" placeholder="default" autoComplete="off"/></Field><Field label="Region"><input name="region" defaultValue="us-east-1" placeholder="us-east-1 or all" autoComplete="off"/></Field></div><Field label="Assume role ARN (optional)"><input name="roleArn" placeholder="arn:aws:iam::123456789012:role/KubeMan" autoComplete="off"/></Field><div className="field-grid"><Field label="Access key ID (optional)"><input name="accessKeyId" autoComplete="off"/></Field><Field label="Secret access key (optional)"><input name="secretAccessKey" type="password" autoComplete="new-password"/></Field></div><Field label="Session token (optional)"><input name="sessionToken" type="password" autoComplete="new-password"/></Field></>}{error && <div className="modal-error">{error}</div>}</div><div className="modal-foot"><button type="button" className="secondary" onClick={close} disabled={busy}>Cancel</button><button type="submit" className="primary" disabled={busy}>{busy ? "Discovering AWS…" : bastion ? "Validate & save tunnel" : "Connect & discover clusters"}</button></div></form></div>;
+  return { busy, error, setError, run };
+}
+
+function DiscoveryModal({ close, submit }: { close: () => void; submit: (input: AwsCredentialInput) => Promise<void> }) {
+  const { busy, error, run } = useSubmit(submit);
+  function handleSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const form = new FormData(event.currentTarget);
+    run({ profile: String(form.get("profile") ?? ""), region: String(form.get("region") ?? "us-east-1"), roleArn: String(form.get("roleArn") ?? ""), credentials: String(form.get("credentials") ?? "") });
+  }
+  return <ModalShell title="Connect AWS & discover clusters" description="Validate AWS access, discover EKS clusters, and save their infrastructure and assigned role." busy={busy} busyLabel="Discovering AWS…" submitLabel="Connect & discover clusters" error={error} close={close} onSubmit={handleSubmit}>
+    <div className="discovery-note"><strong>Use a mounted profile or paste temporary credentials</strong><span>Leave credentials empty to use the profile. Pasted keys are used only for this discovery and are not saved. To use a cluster with kubectl, choose <b>Get kubeconfig</b> on it afterwards.</span></div>
+    <div className="field-grid"><Field label="Mounted AWS profile"><input name="profile" defaultValue="default" placeholder="default" autoComplete="off"/></Field><Field label="Region"><input name="region" defaultValue="us-east-1" placeholder="us-east-1 or all" autoComplete="off"/></Field></div>
+    <Field label="Assume role ARN (optional)"><input name="roleArn" placeholder="arn:aws:iam::123456789012:role/KubeMan" autoComplete="off"/></Field>
+    <Field label="Credentials (optional)"><textarea name="credentials" rows={5} placeholder={CREDENTIALS_PLACEHOLDER} spellCheck={false} autoComplete="off" className="mono"/></Field>
+  </ModalShell>;
+}
+
+function ConnectionModal({ draft, clusters, close, submit }: { draft: ConnectionDraft; clusters: AwsCluster[]; close: () => void; submit: (input: ConnectionInput) => Promise<void> }) {
+  const existing = draft.existing;
+  const { busy, error, run } = useSubmit(submit);
+  const [auth, setAuth] = useState<"profile" | "keys">(existing?.auth ?? "profile");
+  const [mode, setMode] = useState<TunnelMode>(existing?.tunnel.mode ?? "none");
+  const [clusterName, setClusterName] = useState(existing?.clusterName ?? draft.clusterName ?? "");
+  const discovered = clusters.find((item) => item.name === clusterName);
+  const privateEndpoint = discovered ? !discovered.endpointPublicAccess : existing ? !existing.endpointPublicAccess : false;
+  function handleSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const form = new FormData(event.currentTarget);
+    const value = (name: string) => String(form.get(name) ?? "").trim();
+    run({
+      clusterName: value("clusterName"), region: value("region"), context: existing?.context ?? value("context"),
+      profile: auth === "profile" ? value("profile") : "", credentials: auth === "keys" ? String(form.get("credentials") ?? "") : "",
+      roleArn: value("roleArn"),
+      tunnel: mode === "ssm" ? { mode, target: value("target") }
+        : mode === "ssh" ? { mode, host: value("host"), sshPort: value("sshPort"), user: value("sshUser"), privateKey: String(form.get("privateKey") ?? "") }
+          : { mode },
+    });
+  }
+  return <ModalShell title={existing ? `Edit ${existing.context}` : "Get kubeconfig"} description="Create a kubeconfig context for an EKS cluster that authenticates with AWS IAM (aws eks get-token), optionally through a tunnel to a private API endpoint." busy={busy} busyLabel="Checking AWS & cluster…" submitLabel={existing ? "Save changes" : "Get kubeconfig"} error={error} close={close} onSubmit={handleSubmit}>
+    <div className="field-grid"><Field label="EKS cluster name"><input name="clusterName" required value={clusterName} onChange={(event) => setClusterName(event.target.value)} list="kubeman-discovered-clusters" placeholder="production" autoComplete="off" readOnly={Boolean(existing)}/><datalist id="kubeman-discovered-clusters">{clusters.map((item) => <option key={`${item.region}:${item.name}`} value={item.name}>{item.region}</option>)}</datalist></Field><Field label="Region"><input name="region" required key={discovered?.region ?? "region"} defaultValue={existing?.region ?? draft.region ?? discovered?.region ?? ""} placeholder="eu-central-1" autoComplete="off" readOnly={Boolean(existing)}/></Field></div>
+    {!existing && <Field label="Context name (optional)"><input name="context" placeholder={clusterName || "defaults to the cluster name"} autoComplete="off"/></Field>}
+    <fieldset className="choice-set"><legend>AWS identity for IAM authentication</legend>
+      <div className="segmented wide" role="radiogroup" aria-label="AWS identity">{([["profile", "Mounted profile"], ["keys", "Paste credentials"]] as const).map(([value, label]) => <button type="button" role="radio" aria-checked={auth === value} key={value} className={auth === value ? "active" : ""} onClick={() => setAuth(value)}>{label}</button>)}</div>
+      {auth === "profile"
+        ? <Field label="AWS profile"><input name="profile" defaultValue={existing?.profile || "default"} placeholder="default" autoComplete="off"/></Field>
+        : <Field label={existing?.auth === "keys" ? "Credentials (leave empty to keep the stored keys)" : "Credentials"}><textarea name="credentials" rows={6} required={existing?.auth !== "keys"} placeholder={CREDENTIALS_PLACEHOLDER} spellCheck={false} autoComplete="off" className="mono"/><small className="field-hint">Kept in KubeMan&apos;s private volume (owner-only file), because kubectl calls <code>aws eks get-token</code> with them on every token refresh. Temporary keys stop working when they expire — paste fresh ones here.</small></Field>}
+      <Field label="Assume role ARN (optional)"><input name="roleArn" defaultValue={existing?.roleArn ?? ""} placeholder="arn:aws:iam::123456789012:role/EksAdmin" autoComplete="off"/></Field>
+    </fieldset>
+    <fieldset className="choice-set"><legend>Reach the API endpoint</legend>
+      <div className="segmented wide" role="radiogroup" aria-label="Tunnel mode">{([["none", "Direct"], ["ssm", "SSM Session Manager"], ["ssh", "SSH bastion"]] as const).map(([value, label]) => <button type="button" role="radio" aria-checked={mode === value} key={value} className={mode === value ? "active" : ""} onClick={() => setMode(value)}>{label}</button>)}</div>
+      {mode === "none" && <small className="field-hint">{privateEndpoint ? "⚠ This cluster's endpoint is private — use SSM or SSH unless KubeMan runs inside its VPC." : "kubectl talks to the EKS endpoint directly."}</small>}
+      {mode === "ssm" && <><Field label="Instance ID"><input name="target" required defaultValue={existing?.tunnel.target ?? ""} placeholder="i-0123456789abcdef0" autoComplete="off"/></Field><small className="field-hint">An instance in the cluster&apos;s VPC with the SSM agent. The identity above needs <code>ssm:StartSession</code> on it and on the <code>AWS-StartPortForwardingSessionToRemoteHost</code> document; the instance must reach the endpoint on 443.</small></>}
+      {mode === "ssh" && <><div className="field-grid three"><Field label="Host or IP"><input name="host" required defaultValue={existing?.tunnel.host ?? ""} placeholder="10.0.1.20 or bastion.example.com" autoComplete="off"/></Field><Field label="User"><input name="sshUser" defaultValue={existing?.tunnel.user ?? "ec2-user"} autoComplete="off"/></Field><Field label="Port"><input name="sshPort" defaultValue={String(existing?.tunnel.sshPort ?? 22)} inputMode="numeric" autoComplete="off"/></Field></div><Field label={existing?.tunnel.mode === "ssh" ? "Private key (leave empty to keep the stored key)" : "Private key"}><textarea name="privateKey" rows={5} required={existing?.tunnel.mode !== "ssh"} placeholder={"-----BEGIN OPENSSH PRIVATE KEY-----\n…\n-----END OPENSSH PRIVATE KEY-----"} spellCheck={false} autoComplete="off" className="mono"/></Field><small className="field-hint">Unencrypted key, stored owner-only. The host key is pinned on first connect.</small></>}
+    </fieldset>
+  </ModalShell>;
+}
+
+function TunnelBadge({ status, mode }: { status?: TunnelStatus; mode: TunnelMode }) {
+  const state = status?.state ?? "unknown";
+  const label = state === "up" ? "connected" : state === "down" || state === "error" ? "down" : state === "stopped" ? "stopped" : "connecting";
+  return <span className={`tunnel-badge ${label}`} title={status?.message || undefined}><i />{mode.toUpperCase()} {label}</span>;
+}
+
+function ConnectionsPanel({ connections, canManage, onAdd, onEdit, onRemove, onTest }: { connections: ClusterConnection[]; canManage: boolean; onAdd: () => void; onEdit: (item: ClusterConnection) => void; onRemove: (item: ClusterConnection) => void; onTest: (item: ClusterConnection) => void }) {
+  return <details className="admin-card admin-fold" open><summary><div><strong>Cluster connections</strong><span>Kubeconfig contexts with AWS IAM authentication, direct or through SSM / SSH tunnels</span></div><b>{connections.length ? `${connections.length} context${connections.length === 1 ? "" : "s"}` : "None yet"}</b></summary><div className="admin-card-body">
+    <div className="vault-notice"><span>⎈</span><div><strong>Used by the terminal and every kubectl call</strong><p>Each connection becomes a kubeconfig context named after it. Pick it in the cluster selector to switch the terminal.</p></div>{canManage && <button className="primary" onClick={onAdd}>+ Get kubeconfig</button>}</div>
+    {connections.length ? <div className="connection-list">{connections.map((item) => <div className="connection-row" key={item.context}>
+      <div className="credential-icon">K8s</div>
+      <div><strong>{item.context}</strong><span>{item.clusterName} · {item.region} · Kubernetes {item.version || "—"} · {item.endpointPublicAccess ? "public" : "private"} endpoint</span><small title={item.identityArn}>IAM: {item.auth === "keys" ? "pasted credentials" : `profile ${item.profile}`}{item.roleArn ? ` → ${iamLabel(item.roleArn)}` : ""}</small></div>
+      <div className="connection-route">{item.tunnel.mode === "none" ? <span className="tunnel-badge direct"><i />Direct</span> : <><TunnelBadge status={item.tunnelStatus} mode={item.tunnel.mode} /><small>{item.tunnel.mode === "ssm" ? item.tunnel.target : `${item.tunnel.user}@${item.tunnel.host}${item.tunnel.sshPort && item.tunnel.sshPort !== 22 ? `:${item.tunnel.sshPort}` : ""}`}</small>{item.tunnelStatus?.message && item.tunnelStatus.state !== "up" && <small className="tunnel-error" title={item.tunnelStatus.message}>{item.tunnelStatus.message}</small>}</>}</div>
+      <div className="connection-actions"><button className="secondary" onClick={() => onTest(item)}>Test</button>{canManage && <><button className="secondary" onClick={() => onEdit(item)}>Edit</button><button className="secondary danger" onClick={() => onRemove(item)}>Remove</button></>}</div>
+    </div>)}</div> : <div className="connection-empty">No kubeconfig contexts yet. {canManage ? "Use “Get kubeconfig” here or on a discovered cluster." : "Ask an administrator to add one."} The terminal still uses the mounted ~/.kube/config.</div>}
+  </div></details>;
 }
 
 function Field({ label, children }: { label: string; children: React.ReactNode }) { return <div className="field"><label>{label}</label>{children}</div>; }
+/** Short name for an IAM ARN: the role of an assumed-role session, else the last path segment. */
+function iamLabel(arn: string) {
+  if (!arn) return "unknown";
+  const path = arn.split(":").pop() ?? arn;
+  const parts = path.split("/");
+  return parts[0] === "assumed-role" && parts[1] ? parts[1] : parts[parts.length - 1];
+}
 function initials(name: string) { return name.split(" ").map((part) => part[0]).join("").slice(0, 2); }

@@ -8,7 +8,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse
 
+import kubeman_connections as connections
+
 STORE = Path.home() / ".kubeman" / "aws-clusters.json"
+TUNNELS = connections.TunnelManager()
 
 
 def aws(env, *args):
@@ -40,6 +43,10 @@ def build_environment(payload):
     access_key = payload.get("accessKeyId", "").strip()
     secret_key = payload.get("secretAccessKey", "").strip()
     session_token = payload.get("sessionToken", "").strip()
+    if str(payload.get("credentials") or "").strip():
+        # Pasted credentials text box (export lines, credentials block or STS JSON).
+        parsed = connections.parse_credentials(payload["credentials"])
+        access_key, secret_key, session_token = parsed["accessKeyId"], parsed["secretAccessKey"], parsed["sessionToken"]
     profile = payload.get("profile", "").strip()
     if access_key and secret_key:
         env["AWS_ACCESS_KEY_ID"] = access_key
@@ -162,6 +169,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/health":
             return self.respond(200, {"ok": True})
+        if self.path == "/connections":
+            return self.respond(200, connections.list_public(TUNNELS))
         if self.path == "/clusters":
             try:
                 return self.respond(200, json.loads(STORE.read_text()) if STORE.exists() else {"clusters": []})
@@ -170,19 +179,46 @@ class Handler(BaseHTTPRequestHandler):
         self.respond(404, {"error": "Not found"})
 
     def do_POST(self):
-        if self.path != "/discover":
+        routes = {
+            "/discover": discover,
+            # Kubeconfig + tunnel per cluster (see kubeman_connections.py).
+            "/connections": lambda payload: connections.upsert(payload, TUNNELS),
+            "/connections/delete": lambda payload: connections.remove(str(payload.get("context", "")), TUNNELS),
+            "/connections/test": lambda payload: connections.test_connection(str(payload.get("context", ""))),
+        }
+        handler = routes.get(self.path)
+        if not handler:
             return self.respond(404, {"error": "Not found"})
+        # Browsers cannot add this header to cross-site form posts (CSRF guard;
+        # the session cookie is SameSite=Lax, which sibling subdomains pass).
+        if self.headers.get("X-KubeMan-Request") != "1":
+            return self.respond(403, {"error": "Missing request header"})
         try:
             length = int(self.headers.get("Content-Length", "0"))
             if length <= 0 or length > 65536:
                 raise ValueError("Invalid request size")
             payload = json.loads(self.rfile.read(length))
-            self.respond(200, discover(payload))
-        except (ValueError, KeyError, RuntimeError, subprocess.TimeoutExpired) as error:
+            if not isinstance(payload, dict):
+                raise ValueError("Invalid request body")
+            self.respond(200, handler(payload))
+        except subprocess.TimeoutExpired:
+            self.respond(400, {"error": "AWS did not respond in time"})
+        except (ValueError, KeyError, RuntimeError) as error:
             self.respond(400, {"error": str(error)})
         except Exception:
-            self.respond(500, {"error": "Cluster discovery failed unexpectedly"})
+            self.respond(500, {"error": "The request failed unexpectedly"})
+
+
+def start_tunnels():
+    items = connections.load_connections()
+    try:
+        connections.write_kubeconfig(items)  # Regenerate in case the format changed.
+    except OSError:
+        pass
+    TUNNELS.sync(items)
+    TUNNELS.start_background()
 
 
 if __name__ == "__main__":
+    start_tunnels()
     ThreadingHTTPServer(("0.0.0.0", 7682), Handler).serve_forever()

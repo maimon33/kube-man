@@ -75,6 +75,8 @@ services:
     environment:
       HOME: /home/operator
       PYTHONDONTWRITEBYTECODE: "1"
+      # kubectl in kubeman-shell reaches cluster tunnels at https://<this name>:17001+
+      KUBEMAN_TUNNEL_HOST: kubeman-aws
     volumes:
       - kubeman-shell-home:/home/operator
       - "${HOME}/.aws:/home/operator/.aws:ro"
@@ -85,7 +87,8 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
-    pids_limit: 128
+    # Tunnels (ssh / aws ssm + session-manager-plugin) run here.
+    pids_limit: 256
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:7682/health"]
       interval: 15s

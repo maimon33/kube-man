@@ -52,17 +52,20 @@ stderr combined. SSM keeps only the last ~24 KB; if it is cut off, open the link
 | Gateway shows "Caddy works!" | `docker/Caddyfile` did not reach the host. `deploy.sh` now refuses to start without it. |
 | Site shows the old console | Cloudflare tunnel routing, see below. |
 
-## Public routing (open item)
+## Public routing
 
 `kubeman.maimons.dev` goes through the Cloudflare tunnel on the host
-(`/etc/cloudflared/config.yml`) to `127.0.0.1:3003`. That port still belongs to
-the legacy container `platform-kubeman` (from `/opt/platform/compose.yaml`,
-started by `maimons-infra/platform/deploy-services.sh`). The stack deployed here
-listens on `127.0.0.1:3080`, so it is not public until one of:
+(`cloudflared tunnel --config /etc/cloudflared/config.yml run`) to
+`127.0.0.1:3003`. Since 2026-12-12 that port belongs to `kubeman-gateway`:
+`/opt/kubeman/.env` sets `KUBEMAN_PORT=3003` and `KUBEMAN_PUBLIC_URL=https://kubeman.maimons.dev`.
+The site is also behind Cloudflare Access (email code), in front of KubeMan's own Google sign-in.
 
-- the tunnel ingress for `kubeman.maimons.dev` points to `http://127.0.0.1:3080`, or
-- `platform-kubeman` is removed (and dropped from that compose file and script)
-  and `/opt/kubeman/.env` sets `KUBEMAN_PORT=3003`.
+The legacy container `platform-kubeman` (web only, `kubeman:amd64-latest`, from
+`/opt/platform/compose.yaml`, started by `maimons-infra/platform/deploy-services.sh`)
+is stopped with restart disabled. **Remove it from that compose file and script**, or
+the next platform deploy will try to bind 3003 again. Symptom when the wrong
+container answers: "Bootstrap service is unavailable" and `/status` returns a plain
+`Not Found` without the gateway's `X-Content-Type-Options` header.
 
 ## Permissions this relies on
 

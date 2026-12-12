@@ -41,8 +41,8 @@ DB_LOCK = threading.RLock()
 # them by name. Add new permissions here and (optionally) to the built-in roles.
 PERMISSIONS = {
     "clusters:view": ("Clusters", "View discovered clusters and their infrastructure"),
-    "clusters:manage": ("Clusters", "Add, refresh and remove clusters and tunnels"),
-    "credentials:manage": ("Clusters", "Connect AWS credentials and run discovery"),
+    "clusters:manage": ("Clusters", "Add, change and remove cluster connections (kubeconfig, tunnels); also needs credentials:manage"),
+    "credentials:manage": ("Clusters", "Connect AWS credentials, run discovery, store keys for cluster connections"),
     "resources:view": ("Kubernetes", "View workloads, services and topology"),
     "resources:manage": ("Kubernetes", "Change or delete Kubernetes resources"),
     "events:view": ("Kubernetes", "View events and history"),

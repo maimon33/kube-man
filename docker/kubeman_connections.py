@@ -1,0 +1,773 @@
+"""Cluster connections: kubeconfig generation for EKS and private-endpoint tunnels.
+
+Used by the kubeman-aws service (docker/aws-discovery-api.py). A connection is
+one kubeconfig context: an EKS cluster name + region, the AWS identity used for
+IAM authentication (a mounted profile or pasted credentials, optionally with a
+role to assume) and an optional tunnel (SSM Session Manager or SSH) for
+clusters whose API endpoint is private.
+
+Everything lives in the shell home volume, which kubeman-shell mounts too:
+
+  ~/.kubeman/connections.json       connection records (no secret values)
+  ~/.kubeman/managed-kubeconfig     generated kubeconfig, one context per connection
+  ~/.kubeman/secrets/aws-credentials  pasted AWS keys, profile "kubeman-<context>" (0600)
+  ~/.kubeman/secrets/ssh-<context>.key  SSH private keys (0600)
+  ~/.kubeman/secrets/known_hosts    SSH host keys, pinned on first connect
+
+kubectl authenticates with `aws eks get-token` on every token refresh, which is
+why pasted keys have to be kept (0600, readable only by the operator user).
+
+Tunnels run in this service's container. The tunnel program (ssh or the
+session-manager-plugin) listens on 127.0.0.1:<port + 1000>; a relay exposes it
+on <port> to the private compose network, where kubectl in kubeman-shell
+reaches it as https://<KUBEMAN_TUNNEL_HOST>:<port> with tls-server-name set to
+the EKS endpoint host so the API server certificate still validates.
+"""
+import configparser
+import ipaddress
+import json
+import os
+import re
+import socket
+import subprocess
+import threading
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import urlparse
+
+STATE_DIR = Path(os.environ.get("KUBEMAN_STATE_DIR") or (Path.home() / ".kubeman"))
+CONNECTIONS_FILE = STATE_DIR / "connections.json"
+KUBECONFIG_FILE = STATE_DIR / "managed-kubeconfig"
+SECRETS_DIR = STATE_DIR / "secrets"
+AWS_CREDENTIALS_FILE = SECRETS_DIR / "aws-credentials"
+KNOWN_HOSTS_FILE = SECRETS_DIR / "known_hosts"
+
+# Name other containers use to reach the tunnels (the compose service name).
+TUNNEL_HOST = os.environ.get("KUBEMAN_TUNNEL_HOST", "kubeman-aws")
+TUNNEL_PORT_FIRST = int(os.environ.get("KUBEMAN_TUNNEL_PORT_FIRST", "17001"))
+TUNNEL_PORT_LAST = TUNNEL_PORT_FIRST + 199
+INTERNAL_PORT_OFFSET = 1000
+AWS_BIN = os.environ.get("KUBEMAN_AWS_BIN", "aws")
+SSH_BIN = os.environ.get("KUBEMAN_SSH_BIN", "ssh")
+KUBECTL_BIN = os.environ.get("KUBEMAN_KUBECTL_BIN", "kubectl")
+
+CONTEXT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
+CLUSTER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,99}$")
+REGION_RE = re.compile(r"^[a-z]{2}(-[a-z]+)+-\d{1,2}$")
+PROFILE_RE = re.compile(r"^[A-Za-z0-9._@+-]{1,64}$")
+ROLE_RE = re.compile(r"^arn:aws[a-z-]*:iam::\d{12}:role/[\w+=,.@/-]{1,512}$")
+INSTANCE_RE = re.compile(r"^(i|mi)-[0-9a-f]{8,17}$")
+HOSTNAME_RE = re.compile(r"^(?=.{1,253}$)[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$")
+SSH_USER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]{0,31}$")
+ACCESS_KEY_RE = re.compile(r"^[A-Z0-9]{16,128}$")
+
+_lock = threading.RLock()
+
+
+class ConnectionError_(ValueError):
+    """A request the user can fix; reported back as a 400."""
+
+
+def now_iso():
+    return datetime.now(timezone.utc).isoformat()
+
+
+# ------------------------------------------------------------ credentials ---
+
+_KEY_ALIASES = {
+    "aws_access_key_id": "accessKeyId", "accesskeyid": "accessKeyId",
+    "aws_secret_access_key": "secretAccessKey", "secretaccesskey": "secretAccessKey",
+    "aws_session_token": "sessionToken", "sessiontoken": "sessionToken",
+    "aws_security_token": "sessionToken",
+}
+_LINE_RE = re.compile(
+    r"""^\s*(?:export\s+|set\s+|\$env:)?(?P<key>[A-Za-z_]+)\s*[=:]\s*(?P<q>["']?)(?P<value>[^"'\s,]+)(?P=q)\s*,?\s*$""",
+    re.IGNORECASE,
+)
+
+
+def parse_credentials(text):
+    """Parse AWS keys pasted in any common form.
+
+    Accepts `export AWS_ACCESS_KEY_ID=...` lines (bash, also `set` / `$Env:`),
+    a credentials-file block (`aws_access_key_id = ...`), or the JSON printed by
+    `aws sts assume-role` / `get-session-token` / `configure export-credentials`.
+    Returns {"accessKeyId", "secretAccessKey", "sessionToken"}.
+    """
+    text = (text or "").strip()
+    if not text:
+        raise ConnectionError_("Paste AWS credentials or use a profile")
+    found = {}
+    if text.startswith("{"):
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError as error:
+            raise ConnectionError_(f"Credentials JSON is not valid: {error.msg}") from None
+        if isinstance(data, dict) and isinstance(data.get("Credentials"), dict):
+            data = data["Credentials"]
+        if not isinstance(data, dict):
+            raise ConnectionError_("Credentials JSON must be an object")
+        for key, value in data.items():
+            target = _KEY_ALIASES.get(str(key).lower().replace("_", "")) or _KEY_ALIASES.get(str(key).lower())
+            if target and isinstance(value, str):
+                found[target] = value.strip()
+    else:
+        for line in text.splitlines():
+            match = _LINE_RE.match(line)
+            if not match:
+                continue
+            target = _KEY_ALIASES.get(match.group("key").lower())
+            if target:
+                found[target] = match.group("value").strip()
+    access_key = found.get("accessKeyId", "")
+    secret_key = found.get("secretAccessKey", "")
+    session_token = found.get("sessionToken", "")
+    if not access_key or not secret_key:
+        raise ConnectionError_("Could not find an access key ID and secret access key in the pasted credentials")
+    if not ACCESS_KEY_RE.match(access_key):
+        raise ConnectionError_("The access key ID does not look valid")
+    if len(secret_key) < 16:
+        raise ConnectionError_("The secret access key does not look valid")
+    if access_key.startswith("ASIA") and not session_token:
+        raise ConnectionError_("Temporary credentials (ASIA…) also need the session token")
+    return {"accessKeyId": access_key, "secretAccessKey": secret_key, "sessionToken": session_token}
+
+
+def credentials_profile(context):
+    return f"kubeman-{context}"
+
+
+def _read_credentials_file():
+    parser = configparser.RawConfigParser()
+    if AWS_CREDENTIALS_FILE.exists():
+        parser.read(AWS_CREDENTIALS_FILE)
+    return parser
+
+
+def _write_private(path, text):
+    SECRETS_DIR.mkdir(parents=True, exist_ok=True)
+    os.chmod(SECRETS_DIR, 0o700)
+    temp = path.with_name(path.name + ".tmp")
+    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as handle:
+        handle.write(text)
+    os.chmod(temp, 0o600)
+    temp.replace(path)
+
+
+def store_credentials(context, creds):
+    parser = _read_credentials_file()
+    section = credentials_profile(context)
+    if parser.has_section(section):
+        parser.remove_section(section)
+    parser.add_section(section)
+    parser.set(section, "aws_access_key_id", creds["accessKeyId"])
+    parser.set(section, "aws_secret_access_key", creds["secretAccessKey"])
+    if creds.get("sessionToken"):
+        parser.set(section, "aws_session_token", creds["sessionToken"])
+    _write_parser(parser)
+
+
+def forget_credentials(context):
+    parser = _read_credentials_file()
+    if parser.remove_section(credentials_profile(context)):
+        _write_parser(parser)
+
+
+def _write_parser(parser):
+    from io import StringIO
+    buffer = StringIO()
+    parser.write(buffer)
+    _write_private(AWS_CREDENTIALS_FILE, buffer.getvalue())
+
+
+def has_stored_credentials(context):
+    return _read_credentials_file().has_section(credentials_profile(context))
+
+
+# ------------------------------------------------------------------- AWS ----
+
+def aws(env, *args, timeout=45):
+    command = [AWS_BIN, *args, "--output", "json", "--no-cli-pager"]
+    result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=timeout)
+    if result.returncode:
+        lines = result.stderr.strip().splitlines()
+        raise ConnectionError_(lines[-1] if lines else "AWS request failed")
+    return json.loads(result.stdout or "{}")
+
+
+def base_env():
+    env = os.environ.copy()
+    for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_SECURITY_TOKEN", "AWS_PROFILE"):
+        env.pop(name, None)
+    return env
+
+
+def identity_env(record, assume_role=True, session_name="kubeman"):
+    """Environment for AWS CLI calls made as this connection's identity."""
+    env = base_env()
+    env["AWS_REGION"] = env["AWS_DEFAULT_REGION"] = record["region"]
+    if record["auth"] == "keys":
+        env["AWS_SHARED_CREDENTIALS_FILE"] = str(AWS_CREDENTIALS_FILE)
+        env["AWS_PROFILE"] = credentials_profile(record["context"])
+    else:
+        env["AWS_PROFILE"] = record["profile"]
+    if assume_role and record.get("roleArn"):
+        assumed = aws(env, "sts", "assume-role", "--role-arn", record["roleArn"], "--role-session-name", session_name)["Credentials"]
+        env.pop("AWS_PROFILE", None)
+        env["AWS_ACCESS_KEY_ID"] = assumed["AccessKeyId"]
+        env["AWS_SECRET_ACCESS_KEY"] = assumed["SecretAccessKey"]
+        env["AWS_SESSION_TOKEN"] = assumed["SessionToken"]
+    return env
+
+
+def _temporary_keys_env(region, creds):
+    env = base_env()
+    env["AWS_REGION"] = env["AWS_DEFAULT_REGION"] = region
+    env["AWS_ACCESS_KEY_ID"] = creds["accessKeyId"]
+    env["AWS_SECRET_ACCESS_KEY"] = creds["secretAccessKey"]
+    if creds.get("sessionToken"):
+        env["AWS_SESSION_TOKEN"] = creds["sessionToken"]
+    return env
+
+
+# ------------------------------------------------------------ connections ---
+
+def load_connections():
+    try:
+        data = json.loads(CONNECTIONS_FILE.read_text())
+        return [item for item in data.get("connections", []) if isinstance(item, dict)]
+    except FileNotFoundError:
+        return []
+    except (OSError, json.JSONDecodeError):
+        return []
+
+
+def save_connections(items):
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    temp = CONNECTIONS_FILE.with_suffix(".tmp")
+    temp.write_text(json.dumps({"connections": items}, indent=2))
+    os.chmod(temp, 0o600)
+    temp.replace(CONNECTIONS_FILE)
+
+
+def ssh_key_path(context):
+    return SECRETS_DIR / f"ssh-{context}.key"
+
+
+def _clean(payload, key, limit=256):
+    value = payload.get(key, "")
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ConnectionError_(f"{key} must be text")
+    value = value.strip()
+    if len(value) > limit:
+        raise ConnectionError_(f"{key} is too long")
+    return value
+
+
+def _valid_host(value):
+    try:
+        ipaddress.ip_address(value)
+        return True
+    except ValueError:
+        return bool(HOSTNAME_RE.match(value))
+
+
+def _free_port(items, context):
+    for item in items:
+        if item["context"] == context and item.get("tunnel", {}).get("port"):
+            return item["tunnel"]["port"]
+    used = {item.get("tunnel", {}).get("port") for item in items}
+    for port in range(TUNNEL_PORT_FIRST, TUNNEL_PORT_LAST + 1):
+        if port not in used:
+            return port
+    raise ConnectionError_("No free tunnel ports left")
+
+
+def validate_request(payload, existing):
+    """Normalize a create/update request. Returns (record, creds, ssh_key)."""
+    cluster = _clean(payload, "clusterName", 100)
+    region = _clean(payload, "region", 32)
+    context = _clean(payload, "context", 100) or cluster
+    profile = _clean(payload, "profile", 64)
+    role_arn = _clean(payload, "roleArn", 600)
+    credentials_text = _clean(payload, "credentials", 8192)
+    if not CLUSTER_RE.match(cluster):
+        raise ConnectionError_("Enter the EKS cluster name")
+    if not REGION_RE.match(region):
+        raise ConnectionError_("Enter a single AWS region, e.g. eu-central-1")
+    if not CONTEXT_RE.match(context):
+        raise ConnectionError_("Context name may contain letters, digits, dot, dash and underscore")
+    if role_arn and not ROLE_RE.match(role_arn):
+        raise ConnectionError_("Role ARN must look like arn:aws:iam::123456789012:role/Name")
+    previous = next((item for item in existing if item["context"] == context), None)
+
+    creds = None
+    if credentials_text:
+        creds = parse_credentials(credentials_text)
+        auth = "keys"
+    elif profile:
+        if not PROFILE_RE.match(profile):
+            raise ConnectionError_("Profile name is not valid")
+        auth = "profile"
+    elif previous and previous["auth"] == "keys" and has_stored_credentials(context):
+        auth = "keys"  # Editing a connection without re-pasting its keys.
+    else:
+        raise ConnectionError_("Choose an AWS profile or paste credentials")
+
+    tunnel_in = payload.get("tunnel") or {}
+    if not isinstance(tunnel_in, dict):
+        raise ConnectionError_("Invalid tunnel settings")
+    mode = _clean(tunnel_in, "mode", 8) or "none"
+    tunnel = {"mode": mode}
+    ssh_key = None
+    if mode == "ssm":
+        target = _clean(tunnel_in, "target", 32)
+        if not INSTANCE_RE.match(target):
+            raise ConnectionError_("SSM target must be an instance ID such as i-0123456789abcdef0")
+        tunnel["target"] = target
+    elif mode == "ssh":
+        host = _clean(tunnel_in, "host", 253)
+        user = _clean(tunnel_in, "user", 32) or "ec2-user"
+        port_text = str(tunnel_in.get("sshPort") or "22").strip()
+        if not _valid_host(host):
+            raise ConnectionError_("SSH host must be a hostname or IP address")
+        if not SSH_USER_RE.match(user):
+            raise ConnectionError_("SSH user is not valid")
+        if not port_text.isdigit() or not 0 < int(port_text) < 65536:
+            raise ConnectionError_("SSH port must be between 1 and 65535")
+        key_text = tunnel_in.get("privateKey") or ""
+        if not isinstance(key_text, str) or len(key_text) > 16384:
+            raise ConnectionError_("SSH private key is too long")
+        key_text = key_text.strip()
+        if key_text:
+            if "PRIVATE KEY-----" not in key_text:
+                raise ConnectionError_("Paste an unencrypted private key (-----BEGIN … PRIVATE KEY-----)")
+            if "ENCRYPTED" in key_text or "Proc-Type: 4,ENCRYPTED" in key_text:
+                raise ConnectionError_("Passphrase-protected keys are not supported; paste an unencrypted key")
+            ssh_key = key_text + "\n"
+        elif not ssh_key_path(context).exists():
+            raise ConnectionError_("Paste the SSH private key for the bastion")
+        tunnel.update({"host": host, "user": user, "sshPort": int(port_text)})
+    elif mode != "none":
+        raise ConnectionError_("Tunnel mode must be none, ssm or ssh")
+    if mode != "none":
+        tunnel["port"] = _free_port(existing, context)
+
+    record = {
+        "context": context, "clusterName": cluster, "region": region,
+        "auth": auth, "profile": profile if auth == "profile" else "",
+        "roleArn": role_arn, "tunnel": tunnel,
+    }
+    return record, creds, ssh_key
+
+
+def describe(record, env):
+    identity = aws(env, "sts", "get-caller-identity")
+    cluster = aws(env, "eks", "describe-cluster", "--name", record["clusterName"]).get("cluster", {})
+    endpoint = cluster.get("endpoint", "")
+    ca = (cluster.get("certificateAuthority") or {}).get("data", "")
+    if not endpoint or not ca:
+        raise ConnectionError_(f"Cluster {record['clusterName']} has no API endpoint yet (status {cluster.get('status', 'unknown')})")
+    vpc = cluster.get("resourcesVpcConfig", {})
+    return {
+        "endpoint": endpoint, "certificateAuthority": ca,
+        "status": cluster.get("status", ""), "version": cluster.get("version", ""),
+        "arn": cluster.get("arn", ""),
+        "endpointPublicAccess": bool(vpc.get("endpointPublicAccess")),
+        "endpointPrivateAccess": bool(vpc.get("endpointPrivateAccess")),
+        "identityArn": identity.get("Arn", ""), "accountId": identity.get("Account", ""),
+    }
+
+
+def upsert(payload, tunnels=None):
+    with _lock:
+        existing = load_connections()
+        record, creds, ssh_key = validate_request(payload, existing)
+        # Validate the identity and fetch the cluster before saving anything.
+        if creds:
+            env = _temporary_keys_env(record["region"], creds)
+            if record["roleArn"]:
+                assumed = aws(env, "sts", "assume-role", "--role-arn", record["roleArn"], "--role-session-name", "kubeman-connect")["Credentials"]
+                env = _temporary_keys_env(record["region"], {"accessKeyId": assumed["AccessKeyId"], "secretAccessKey": assumed["SecretAccessKey"], "sessionToken": assumed["SessionToken"]})
+        else:
+            env = identity_env(record, session_name="kubeman-connect")
+        details = describe(record, env)
+        record.update(details)
+        record["updatedAt"] = now_iso()
+
+        if creds:
+            store_credentials(record["context"], creds)
+        elif record["auth"] == "profile":
+            forget_credentials(record["context"])
+        if ssh_key:
+            _write_private(ssh_key_path(record["context"]), ssh_key)
+        if record["tunnel"]["mode"] != "ssh" and ssh_key_path(record["context"]).exists():
+            ssh_key_path(record["context"]).unlink()
+
+        items = [item for item in existing if item["context"] != record["context"]] + [record]
+        items.sort(key=lambda item: item["context"])
+        save_connections(items)
+        write_kubeconfig(items)
+        if tunnels:
+            tunnels.sync(items)
+
+        warnings = []
+        if record["tunnel"]["mode"] == "none" and not record["endpointPublicAccess"]:
+            warnings.append("This cluster's API endpoint is private. Add an SSM or SSH tunnel unless KubeMan runs inside its VPC.")
+        return {"connection": public_record(record, tunnels), "warnings": warnings}
+
+
+def remove(context, tunnels=None):
+    with _lock:
+        items = load_connections()
+        if not any(item["context"] == context for item in items):
+            raise ConnectionError_("No such connection")
+        items = [item for item in items if item["context"] != context]
+        save_connections(items)
+        write_kubeconfig(items)
+        forget_credentials(context)
+        if ssh_key_path(context).exists():
+            ssh_key_path(context).unlink()
+        if tunnels:
+            tunnels.sync(items)
+        return {"ok": True}
+
+
+def public_record(record, tunnels=None):
+    item = {key: value for key, value in record.items() if key != "certificateAuthority"}
+    item["hasStoredCredentials"] = record["auth"] == "keys"
+    if record.get("tunnel", {}).get("mode", "none") != "none":
+        item["tunnelStatus"] = tunnels.status(record["context"]) if tunnels else {"state": "unknown"}
+    return item
+
+
+def list_public(tunnels=None):
+    return {"connections": [public_record(item, tunnels) for item in load_connections()]}
+
+
+# ------------------------------------------------------------- kubeconfig ---
+
+def kubeconfig_entry(record):
+    """kubeconfig cluster/user/context for one connection (as dicts)."""
+    name = f"kubeman/{record['context']}"
+    host = urlparse(record["endpoint"]).hostname or ""
+    cluster = {"certificate-authority-data": record["certificateAuthority"]}
+    tunnel = record.get("tunnel", {})
+    if tunnel.get("mode", "none") != "none":
+        cluster["server"] = f"https://{TUNNEL_HOST}:{tunnel['port']}"
+        cluster["tls-server-name"] = host
+    else:
+        cluster["server"] = record["endpoint"]
+
+    if record["auth"] == "keys":
+        profile = credentials_profile(record["context"])
+        env = [{"name": "AWS_SHARED_CREDENTIALS_FILE", "value": str(AWS_CREDENTIALS_FILE)}]
+    else:
+        profile = record["profile"]
+        env = []
+    args = ["--profile", profile, "--region", record["region"], "eks", "get-token",
+            "--cluster-name", record["clusterName"], "--output", "json"]
+    if record.get("roleArn"):
+        args += ["--role-arn", record["roleArn"]]
+    user = {"exec": {
+        "apiVersion": "client.authentication.k8s.io/v1beta1",
+        "command": AWS_BIN, "args": args, "env": env or None,
+        "interactiveMode": "Never", "provideClusterInfo": False,
+    }}
+    if user["exec"]["env"] is None:
+        del user["exec"]["env"]
+    return (
+        {"name": name, "cluster": cluster},
+        {"name": name, "user": user},
+        {"name": record["context"], "context": {"cluster": name, "user": name}},
+    )
+
+
+def build_kubeconfig(items):
+    config = {"apiVersion": "v1", "kind": "Config", "preferences": {}, "clusters": [], "users": [], "contexts": []}
+    for record in items:
+        cluster, user, context = kubeconfig_entry(record)
+        config["clusters"].append(cluster)
+        config["users"].append(user)
+        config["contexts"].append(context)
+    return config
+
+
+def write_kubeconfig(items):
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    temp = KUBECONFIG_FILE.with_name(KUBECONFIG_FILE.name + ".tmp")
+    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as handle:
+        # JSON is valid YAML, and kubectl reads both.
+        json.dump(build_kubeconfig(items), handle, indent=2)
+    temp.replace(KUBECONFIG_FILE)
+
+
+def test_connection(context, timeout=20):
+    """Call /version through the generated kubeconfig, as kubectl would."""
+    if not any(item["context"] == context for item in load_connections()):
+        raise ConnectionError_("No such connection")
+    command = [KUBECTL_BIN, "--kubeconfig", str(KUBECONFIG_FILE), "--context", context,
+               "--request-timeout", f"{timeout}s", "get", "--raw", "/version"]
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, timeout=timeout + 10, env=base_env())
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": "Timed out waiting for the Kubernetes API"}
+    if result.returncode:
+        lines = [line for line in result.stderr.strip().splitlines() if line.strip()]
+        error = lines[-1] if lines else "kubectl failed"
+        if "Unauthorized" in error or "(401)" in error:
+            error += " — the IAM identity needs an EKS access entry (or an aws-auth mapping) on this cluster"
+        return {"ok": False, "error": error}
+    try:
+        version = json.loads(result.stdout)
+    except json.JSONDecodeError:
+        version = {}
+    return {"ok": True, "version": version.get("gitVersion", ""), "platform": version.get("platform", "")}
+
+
+# ---------------------------------------------------------------- tunnels ---
+
+def tunnel_command(record):
+    """Command (argv, env) that forwards 127.0.0.1:<internal> to the API endpoint."""
+    tunnel = record["tunnel"]
+    internal = tunnel["port"] + INTERNAL_PORT_OFFSET
+    endpoint = urlparse(record["endpoint"])
+    remote, remote_port = endpoint.hostname, endpoint.port or 443
+    if tunnel["mode"] == "ssh":
+        argv = [
+            SSH_BIN, "-N", "-T",
+            "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes",
+            "-o", "ServerAliveInterval=20", "-o", "ServerAliveCountMax=3",
+            "-o", "ConnectTimeout=15", "-o", "StrictHostKeyChecking=accept-new",
+            "-o", f"UserKnownHostsFile={KNOWN_HOSTS_FILE}", "-o", "IdentitiesOnly=yes",
+            "-i", str(ssh_key_path(record["context"])), "-p", str(tunnel["sshPort"]),
+            "-L", f"127.0.0.1:{internal}:{remote}:{remote_port}",
+            f"{tunnel['user']}@{tunnel['host']}",
+        ]
+        return argv, base_env()
+    if tunnel["mode"] == "ssm":
+        env = identity_env(record, session_name="kubeman-tunnel")
+        parameters = json.dumps({"host": [remote], "portNumber": [str(remote_port)], "localPortNumber": [str(internal)]})
+        argv = [AWS_BIN, "ssm", "start-session", "--target", tunnel["target"],
+                "--document-name", "AWS-StartPortForwardingSessionToRemoteHost",
+                "--parameters", parameters, "--region", record["region"]]
+        return argv, env
+    raise ValueError("No tunnel for this connection")
+
+
+def _port_open(port, host="127.0.0.1", timeout=0.5):
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+class Relay:
+    """Accept on 0.0.0.0:<port> and pipe each connection to 127.0.0.1:<target>."""
+
+    def __init__(self, port, target, bind="0.0.0.0"):
+        self.target = target
+        self.server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.server.bind((bind, port))
+        self.server.listen(64)
+        self.closed = False
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    def _accept(self):
+        while not self.closed:
+            try:
+                client, _ = self.server.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._serve, args=(client,), daemon=True).start()
+
+    def _serve(self, client):
+        try:
+            upstream = socket.create_connection(("127.0.0.1", self.target), timeout=10)
+        except OSError:
+            client.close()
+            return
+        upstream.settimeout(None)
+        threading.Thread(target=self._pipe, args=(client, upstream), daemon=True).start()
+        self._pipe(upstream, client)
+
+    @staticmethod
+    def _pipe(source, sink):
+        try:
+            while True:
+                data = source.recv(65536)
+                if not data:
+                    break
+                sink.sendall(data)
+        except OSError:
+            pass
+        finally:
+            for sock in (source, sink):
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                sock.close()
+
+    def close(self):
+        self.closed = True
+        try:
+            self.server.close()
+        except OSError:
+            pass
+
+
+class Tunnel:
+    def __init__(self, record):
+        self.record = record
+        self.key = json.dumps({k: record.get(k) for k in ("tunnel", "endpoint", "auth", "profile", "roleArn", "region", "updatedAt")}, sort_keys=True)
+        self.process = None
+        self.relay = None
+        self.state = "starting"
+        self.message = ""
+        self.restarts = 0
+        self.since = now_iso()
+        self.next_start = 0.0
+        self.stderr_tail = []
+
+    @property
+    def internal(self):
+        return self.record["tunnel"]["port"] + INTERNAL_PORT_OFFSET
+
+    def set_state(self, state, message=""):
+        if state != self.state:
+            self.since = now_iso()
+        self.state, self.message = state, message
+
+    def start(self):
+        if self.relay is None:
+            try:
+                self.relay = Relay(self.record["tunnel"]["port"], self.internal)
+            except OSError as error:
+                self.set_state("error", f"Cannot listen on port {self.record['tunnel']['port']}: {error.strerror}")
+                self.next_start = time.monotonic() + 10
+                return
+        try:
+            argv, env = tunnel_command(self.record)
+        except (ConnectionError_, subprocess.TimeoutExpired) as error:
+            self.set_state("error", str(error) or "Could not get AWS credentials")
+            self._backoff()
+            return
+        self.stderr_tail = []
+        self.process = subprocess.Popen(argv, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                        stderr=subprocess.STDOUT, text=True, start_new_session=True)
+        threading.Thread(target=self._read_output, args=(self.process,), daemon=True).start()
+        self.set_state("connecting", "")
+
+    def _read_output(self, process):
+        try:
+            for line in process.stdout:
+                line = line.strip()
+                if line:
+                    self.stderr_tail = (self.stderr_tail + [line])[-5:]
+        except (OSError, ValueError):
+            pass
+        finally:
+            process.stdout.close()
+
+    def _backoff(self):
+        self.restarts += 1
+        self.next_start = time.monotonic() + min(60, 2 ** min(self.restarts, 6))
+
+    def check(self):
+        if self.process is None:
+            if time.monotonic() >= self.next_start:
+                self.start()
+            return
+        code = self.process.poll()
+        if code is None:
+            # Probe the local port only until it first opens: each probe through
+            # SSM/SSH opens a stream to the API server. After that, ssh
+            # (ServerAlive) and the SSM plugin exit when the session breaks.
+            if self.state != "up" and _port_open(self.internal):
+                self.restarts = 0
+                self.set_state("up", "")
+            return
+        detail = next((line for line in reversed(self.stderr_tail) if line), "") or f"exited with code {code}"
+        self.set_state("down", detail)
+        self.process = None
+        self._backoff()
+
+    def stop(self):
+        if self.process and self.process.poll() is None:
+            try:
+                os.killpg(self.process.pid, 15)
+            except OSError:
+                pass
+            try:
+                self.process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                os.killpg(self.process.pid, 9)
+        self.process = None
+        if self.relay:
+            self.relay.close()
+            self.relay = None
+
+    def status(self):
+        return {"state": self.state, "message": self.message, "since": self.since, "restarts": self.restarts,
+                "port": self.record["tunnel"]["port"], "mode": self.record["tunnel"]["mode"]}
+
+
+class TunnelManager:
+    """Keeps one tunnel per connection that has one, restarting with backoff."""
+
+    def __init__(self, interval=2.0):
+        self.tunnels = {}
+        self.interval = interval
+        self.lock = threading.Lock()
+        self.running = False
+
+    def sync(self, items):
+        with self.lock:
+            wanted = {item["context"]: item for item in items if item.get("tunnel", {}).get("mode", "none") != "none"}
+            for context in list(self.tunnels):
+                tunnel = self.tunnels[context]
+                if context not in wanted or Tunnel(wanted[context]).key != tunnel.key:
+                    tunnel.stop()
+                    del self.tunnels[context]
+            for context, record in wanted.items():
+                if context not in self.tunnels:
+                    tunnel = Tunnel(record)
+                    self.tunnels[context] = tunnel
+                    tunnel.start()
+
+    def status(self, context):
+        # No lock: starting an SSM tunnel can block on AWS for a while.
+        tunnel = self.tunnels.get(context)
+        return tunnel.status() if tunnel else {"state": "stopped"}
+
+    def tick(self):
+        with self.lock:
+            for tunnel in self.tunnels.values():
+                try:
+                    tunnel.check()
+                except Exception as error:  # Keep supervising the others.
+                    tunnel.set_state("error", str(error))
+
+    def run_forever(self):
+        self.running = True
+        while self.running:
+            self.tick()
+            time.sleep(self.interval)
+
+    def start_background(self):
+        threading.Thread(target=self.run_forever, daemon=True).start()
+
+    def stop_all(self):
+        self.running = False
+        with self.lock:
+            for tunnel in self.tunnels.values():
+                tunnel.stop()
+            self.tunnels.clear()

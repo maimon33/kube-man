@@ -1,7 +1,7 @@
 # KubeMan — project state
 
 Working log for process and progress. Update it at the end of each work session.
-Last updated: 2026-09-22.
+Last updated: 2026-12-12.
 
 ## What exists today
 
@@ -15,7 +15,8 @@ Last updated: 2026-09-22.
 | Users, roles, permissions | **New base** | SQLite in the identity service. See below. |
 | Audit log | Basic | Identity events only (sign-in, user/role changes). No cluster actions yet. |
 | Tenant separation | Not started (by request) | See "Extension points". |
-| Bastion / SSM tunnels | UI mock | Modal saves nothing. |
+| Kubeconfig per cluster ("Get kubeconfig") | **New, working** | `docker/kubeman_connections.py` in `kubeman-aws`. Profile or pasted creds + optional role, IAM `get-token` auth, one context per connection in `~/.kubeman/managed-kubeconfig`. |
+| SSM / SSH tunnels | **New, working** | Supervised in `kubeman-aws` (`ssh -L` / `aws ssm start-session` + relay on 17001+). Kubeconfig uses `tls-server-name`. |
 | Storage & persistence panel, stat cards | UI mock | "2.4 GB", "90 days", "1,284 events" are placeholders. |
 
 ## Deployment
@@ -24,11 +25,15 @@ See `docs/deployment.md`. CI builds images to ECR; `scripts/remote.sh deploy <sh
 by hand) ships per-SHA deployment files via S3 and runs `deploy.sh` on the host over SSM.
 `scripts/remote.sh status|logs|run` are the debugging entry points.
 
+2026-12-12: **public now.** The tunnel's 3003 was still served by the legacy
+`platform-kubeman` (old web-only build, so "Bootstrap service is unavailable"). Stopped it,
+moved the gateway to 3003 (`KUBEMAN_PORT=3003`), set `KUBEMAN_PUBLIC_URL`. Setup page and
+redirect URI verified through Cloudflare Access. Still to do: drop `platform-kubeman` from
+`maimons-infra`; `kubeman-data` volume was created by the old `maimons-platform` project.
+
 2026-09-27: found the gateway running Caddy's default config (the old SSM wrapper `sed`-deleted
 the Caddyfile mount and Docker had left an empty `docker/Caddyfile` directory), while the
-health check no longer covered the gateway. Both fixed. **Still open:** `kubeman.maimons.dev`
-routes to `127.0.0.1:3003`, the legacy `platform-kubeman` container; the new stack is on
-3080 and not public yet (options in `docs/deployment.md`).
+health check no longer covered the gateway. Both fixed. (The legacy routing noted then was fixed on 2026-12-12, above.)
 
 ## Architecture
 
@@ -193,8 +198,56 @@ real shell, Google-identity RBAC.
 - Is the shell a normal feature or an admin/break-glass feature?
 - Rename `kubeman-bootstrap` to `kubeman-identity` (needs a volume migration).
 
+## Cluster connections (2026-12-12)
+
+- Before: discovery only listed clusters; nothing produced a kubeconfig. The cluster
+  picker passed EKS cluster *names* to the shell, which never matched the ARN-named
+  contexts, so switching cluster silently kept the default context. Pasted keys were
+  discarded, so kubectl could not use them. The tunnel modal saved nothing.
+- Now: `POST /_km/aws/connections` validates the identity (`sts get-caller-identity`,
+  optional `assume-role`) and `eks describe-cluster`, then writes the record
+  (`connections.json`, no secrets), secrets (`secrets/`, 0600), the managed kubeconfig
+  and (re)starts the tunnel. `GET` lists with live tunnel status; `/test` runs
+  `kubectl get --raw /version`; `/delete` removes everything. Gateway: list/test need
+  `clusters:view`; writes need `clusters:manage` + `credentials:manage`. POSTs to
+  `kubeman-aws` now require the `X-KubeMan-Request` header (CSRF from sibling
+  subdomains; the session cookie is SameSite=Lax).
+- The shell exports `KUBECONFIG=<copy of ~/.kube/config>:<managed-kubeconfig>`.
+  Managed cluster/user entries are named `kubeman/<context>` so they can't be shadowed.
+- `session-manager-plugin` is built from source for Alpine in `Dockerfile.shell`
+  (pinned 1.2.896.0). `kubeman-aws` prod memory 128m → 384m (each SSM tunnel keeps an
+  `aws` CLI process alive).
+- Tests: `tests/test_connections.py` (fake AWS CLI in `tests/fixtures/`). End-to-end
+  tests run real tunnels (SSM via a fake plugin, SSH via a real `sshd`) to a TLS API
+  stand-in through the Kubernetes Python client; they skip without `openssl`, the
+  `kubernetes` package, or root for `sshd`.
+- **Not verified:** the Docker image build (Docker Hub was unreachable from the work
+  environment, so the Go stage for session-manager-plugin and the Caddyfile
+  `expression` matchers were not run), real AWS SSM/EKS, and real kubectl (the Python
+  client stood in). Check with `docker compose build` and `caddy validate`.
+- Open: keys are stored in plain files (owner-only) — a secret broker/KMS would be
+  better; contexts are shared by all users like the rest of the shell home.
+
+## Phone layout (2026-12-12)
+
+- ≤760px: one tile at a time with a bottom tile bar (hidden tiles stay mounted, so the
+  shell survives switching); a ☰ menu replaces the top-bar actions; admin is a normal
+  scrolling page; dialogs are bottom sheets; inputs are 16px (no iOS zoom); the shell is
+  sized to `visualViewport` so the keyboard shrinks it instead of covering it.
+- Touch terminal (any coarse pointer): command field + Run, suggestion chips (recent
+  commands first), keys phones lack (Esc, Tab, ^C/^D/^L/^R, arrows, | ~ - /), A−/A+ font
+  (saved per device; phones default to 11px), ⌨ to type directly into xterm (vim, less).
+  It writes into ttyd's `window.term` in the same-origin iframe (`input()` on xterm ≥ 5.4,
+  else the internal `triggerDataEvent`) — check this if ttyd is upgraded.
+- vinext ignores `viewportFit`/`interactiveWidget`; ConsoleApp appends them to the meta tag.
+- Verified in headless Chrome at 390×844 (touch) against a real ttyd + identity service;
+  desktop layout unchanged. Not tested on a physical iPhone/Android yet.
+
 ## Session log
 
+- 2026-12-12 — Phone layout and touch terminal mode.
+- 2026-12-12 — Cluster connections: kubeconfig get (profile / pasted creds / role), SSM and
+  SSH tunnels, admin UI, gateway routes, tests. Fixed terminal cluster switching for EKS.
 - 2026-09-22 — Added deploy workflow (ECR build + SSH deploy), modeled on mosar's
   build-and-push; SSH replaces its SSM step. Not yet run.
 - 2026-09-22 — Diagnosed and fixed remote bootstrap (gateway, public URL, auth on shell/AWS);
