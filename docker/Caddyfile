@@ -81,6 +81,32 @@
 		}
 	}
 
+	# Read-only cluster views for the console tiles (kubectl through the
+	# connection's kubeconfig and tunnel), served by kubeman-aws. GET only.
+	# Path matchers (not named ones) so they sort ahead of /_km/* below.
+	handle /_km/k8s/overview {
+		@not_get_overview not method GET
+		route {
+			respond @not_get_overview "Method not allowed" 405
+			forward_auth kubeman-bootstrap:7683 {
+				uri /auth/check?permission=resources:view
+			}
+			uri strip_prefix /_km
+			reverse_proxy kubeman-aws:7682
+		}
+	}
+	handle /_km/k8s/events {
+		@not_get_events not method GET
+		route {
+			respond @not_get_events "Method not allowed" 405
+			forward_auth kubeman-bootstrap:7683 {
+				uri /auth/check?permission=events:view
+			}
+			uri strip_prefix /_km
+			reverse_proxy kubeman-aws:7682
+		}
+	}
+
 	# Anything else under /_km is not exposed.
 	handle /_km/* {
 		respond "Not found" 404

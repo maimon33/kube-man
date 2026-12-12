@@ -6,9 +6,10 @@ import subprocess
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 import kubeman_connections as connections
+import kubeman_k8s as k8s
 
 STORE = Path.home() / ".kubeman" / "aws-clusters.json"
 TUNNELS = connections.TunnelManager()
@@ -171,6 +172,19 @@ class Handler(BaseHTTPRequestHandler):
             return self.respond(200, {"ok": True})
         if self.path == "/connections":
             return self.respond(200, connections.list_public(TUNNELS))
+        url = urlparse(self.path)
+        if url.path in ("/k8s/overview", "/k8s/events"):
+            # Read-only views for the console tiles (permission checked by the gateway).
+            query = parse_qs(url.query)
+            context = (query.get("context") or [""])[0]
+            namespace = (query.get("namespace") or [""])[0]
+            try:
+                view = k8s.overview if url.path == "/k8s/overview" else k8s.events
+                return self.respond(200, view(context, namespace))
+            except ValueError as error:
+                return self.respond(400, {"error": str(error)})
+            except Exception:
+                return self.respond(500, {"error": "Reading the cluster failed unexpectedly"})
         if self.path == "/clusters":
             try:
                 return self.respond(200, json.loads(STORE.read_text()) if STORE.exists() else {"clusters": []})
@@ -184,7 +198,7 @@ class Handler(BaseHTTPRequestHandler):
             # Kubeconfig + tunnel per cluster (see kubeman_connections.py).
             "/connections": lambda payload: connections.upsert(payload, TUNNELS),
             "/connections/delete": lambda payload: connections.remove(str(payload.get("context", "")), TUNNELS),
-            "/connections/test": lambda payload: connections.test_connection(str(payload.get("context", ""))),
+            "/connections/test": lambda payload: connections.test_connection(str(payload.get("context", "")), TUNNELS),
             "/connections/instances": connections.list_instances,
         }
         handler = routes.get(self.path)

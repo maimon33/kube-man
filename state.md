@@ -7,7 +7,7 @@ Last updated: 2026-12-12.
 
 | Area | State | Notes |
 |---|---|---|
-| Console UI (tiles: resources, terminal, flow, events) | Prototype | Resources, flow and events tiles show **mock data**. Only the terminal is live. |
+| Console UI (tiles: resources, terminal, flow, events) | **Live** | All four tiles follow the selected cluster connection (since 2026-12-12). |
 | Live terminal | Working | ttyd in `kubeman-shell`, non-root, mounted `~/.kube` and `~/.aws` read-only. Now behind the gateway and gated by `terminal:use`. |
 | AWS EKS discovery | Working | `kubeman-aws`; results persisted per install (not per user). Gated by `clusters:view` / `credentials:manage`. |
 | First-run bootstrap | Fixed for remote use | See "Bootstrap fix" below. |
@@ -257,8 +257,30 @@ real shell, Google-identity RBAC.
   preselected next time. Needs `ec2:DescribeInstances`; `ssm:DescribeInstanceInformation`
   is optional (status shows "unknown" without it).
 
+## Live tiles and connection diagnostics (2026-12-12)
+
+- Kubernetes / Resource flow / Events tiles read the selected connection's cluster:
+  `GET /_km/k8s/overview|events?context=&namespace=` (gateway: `resources:view` /
+  `events:view`) → `docker/kubeman_k8s.py` in kubeman-aws → one `kubectl get
+  namespaces,nodes,pods,replicasets,deployments,statefulsets,daemonsets,services,ingresses
+  -o json` (+ metrics-server if present) through the managed kubeconfig, so the same IAM
+  identity and tunnel as the terminal. Cached 5 s per (context, namespace); the UI polls
+  every 15 s (overview) / 10 s (events, pausable) only while the page is visible.
+  Namespace choice is remembered per context on the device. Clusters without a
+  kubeconfig show a "Get kubeconfig" prompt instead of sample data (mock data removed).
+- Flow = Ingress → Service → workload, from ingress backends and service selectors
+  matched to pod owners (ReplicaSet → Deployment). Capped at 60 boxes when not filtered.
+- Test (Admin → Cluster connections) now runs steps and shows them: Tunnel → Network (TLS
+  handshake through the tunnel, verifying the EKS certificate) → Authentication (`/version`)
+  → Permissions (`auth can-i list pods -A`). It names the likely cause: bastion cannot
+  reach the endpoint (security group / VPC DNS), private endpoint without a tunnel,
+  missing EKS access entry.
+- Terminal: on start it prints which context it uses and whether that context's tunnel
+  port (kubeman-aws:<port>) is reachable from the shell container.
+
 ## Session log
 
+- 2026-12-12 — Live Kubernetes/Flow/Events tiles; step-by-step connection test; terminal tunnel check.
 - 2026-12-12 — Gateway recreated on config change (fixes connections 404); SSM instance picker with pinned bastion.
 - 2026-12-12 — Phone layout and touch terminal mode.
 - 2026-12-12 — Cluster connections: kubeconfig get (profile / pasted creds / role), SSM and

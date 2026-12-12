@@ -594,27 +594,102 @@ def write_kubeconfig(items):
     temp.replace(KUBECONFIG_FILE)
 
 
-def test_connection(context, timeout=20):
-    """Call /version through the generated kubeconfig, as kubectl would."""
-    if not any(item["context"] == context for item in load_connections()):
-        raise ConnectionError_("No such connection")
-    command = [KUBECTL_BIN, "--kubeconfig", str(KUBECONFIG_FILE), "--context", context,
-               "--request-timeout", f"{timeout}s", "get", "--raw", "/version"]
+def _kubectl_test(context, args, timeout):
+    command = [KUBECTL_BIN, "--kubeconfig", str(KUBECONFIG_FILE), "--context", context, "--request-timeout", f"{timeout}s", *args]
     try:
         result = subprocess.run(command, capture_output=True, text=True, timeout=timeout + 10, env=base_env())
     except subprocess.TimeoutExpired:
-        return {"ok": False, "error": "Timed out waiting for the Kubernetes API"}
-    if result.returncode:
-        lines = [line for line in result.stderr.strip().splitlines() if line.strip()]
-        error = lines[-1] if lines else "kubectl failed"
+        return 1, "", "Timed out waiting for the Kubernetes API"
+    return result.returncode, result.stdout, result.stderr
+
+
+def _last_line(text, fallback):
+    lines = [line.strip() for line in text.strip().splitlines() if line.strip()]
+    return lines[-1] if lines else fallback
+
+
+def check_tls(record, timeout=8):
+    """TLS handshake with the API server the way kubectl reaches it: through the
+    tunnel's port (verifying the EKS certificate for the endpoint name) or directly."""
+    import base64
+    import ssl
+    endpoint = urlparse(record["endpoint"])
+    host, port = endpoint.hostname, endpoint.port or 443
+    tunnel = record.get("tunnel", {})
+    via_tunnel = tunnel.get("mode", "none") != "none"
+    target = ("127.0.0.1", tunnel["port"]) if via_tunnel else (host, port)
+    try:
+        context = ssl.create_default_context(cadata=base64.b64decode(record["certificateAuthority"]).decode())
+    except (ValueError, ssl.SSLError):
+        return False, "The stored cluster CA certificate could not be read; edit and save the connection again"
+    try:
+        with socket.create_connection(target, timeout=timeout) as sock:
+            with context.wrap_socket(sock, server_hostname=host) as tls:
+                return True, f"TLS to {host} verified ({tls.version()}){' through the tunnel' if via_tunnel else ''}"
+    except ssl.SSLCertVerificationError as error:
+        return False, f"The server's certificate does not match this cluster: {error.verify_message}"
+    except ConnectionRefusedError:
+        return False, "Nothing is listening on the tunnel port" if via_tunnel else f"{host}:{port} refused the connection"
+    except (socket.timeout, TimeoutError):
+        if via_tunnel:
+            return False, f"The tunnel did not answer in time. The bastion may not reach {host}:{port}"
+        return False, (f"No answer from {host}:{port}. The endpoint is private or blocked here; add an SSM or SSH tunnel"
+                       if not record.get("endpointPublicAccess") else f"No answer from {host}:{port} (public access CIDRs or network)")
+    except (ssl.SSLError, ConnectionResetError, EOFError, OSError) as error:
+        if via_tunnel:
+            return False, (f"The tunnel is up, but the bastion cannot reach {host}:{port}. Allow HTTPS (443) from the bastion "
+                           "to the cluster security group, and check the bastion resolves the endpoint (VPC DNS)")
+        return False, f"Could not reach {host}:{port}: {error}"
+
+
+def test_connection(context, tunnels=None, timeout=20):
+    """Check a connection step by step, the way kubectl uses it: tunnel → TLS to
+    the API server → IAM authentication → what the identity may read."""
+    record = next((item for item in load_connections() if item["context"] == context), None)
+    if not record:
+        raise ConnectionError_("No such connection")
+    steps = []
+
+    def step(name, ok, detail, required=True):
+        steps.append({"step": name, "ok": ok, "detail": detail, "required": required})
+        return ok
+
+    mode = record.get("tunnel", {}).get("mode", "none")
+    if mode != "none" and tunnels is not None:
+        status = tunnels.status(context)
+        if not step("Tunnel", status.get("state") == "up",
+                    f"{mode.upper()} tunnel {status.get('state')}" + (f": {status.get('message')}" if status.get("message") else "")):
+            return _test_result(steps)
+    ok, detail = check_tls(record)
+    if not step("Network", ok, detail):
+        return _test_result(steps)
+    code, out, err = _kubectl_test(context, ["get", "--raw", "/version"], timeout)
+    if code:
+        error = _last_line(err, "kubectl failed")
         if "Unauthorized" in error or "(401)" in error:
             error += " — the IAM identity needs an EKS access entry (or an aws-auth mapping) on this cluster"
-        return {"ok": False, "error": error}
+        step("Authentication", False, error)
+        return _test_result(steps)
     try:
-        version = json.loads(result.stdout)
+        version = json.loads(out)
     except json.JSONDecodeError:
         version = {}
-    return {"ok": True, "version": version.get("gitVersion", ""), "platform": version.get("platform", "")}
+    step("Authentication", True, f"Signed in with IAM; Kubernetes {version.get('gitVersion', '')}".strip())
+    code, out, err = _kubectl_test(context, ["auth", "can-i", "list", "pods", "--all-namespaces"], 15)
+    answer = out.strip().lower()
+    if answer == "yes":
+        step("Permissions", True, "Can list pods in all namespaces", required=False)
+    elif answer == "no":
+        step("Permissions", False, "Signed in, but may not list pods in all namespaces; the tiles will show what this identity can see", required=False)
+    else:
+        step("Permissions", False, f"Could not check permissions: {_last_line(err, 'unknown')}", required=False)
+    return _test_result(steps, version)
+
+
+def _test_result(steps, version=None):
+    failed = next((item for item in steps if not item["ok"] and item["required"]), None)
+    return {"ok": failed is None, "error": f"{failed['step']}: {failed['detail']}" if failed else "",
+            "version": (version or {}).get("gitVersion", ""), "platform": (version or {}).get("platform", ""), "steps": steps}
 
 
 # ---------------------------------------------------------------- tunnels ---

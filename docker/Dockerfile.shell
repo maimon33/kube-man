@@ -28,6 +28,7 @@ COPY --chown=operator:operator docker/shell.bashrc /home/operator/.bashrc
 COPY --chmod=755 docker/start-context-shell.sh /usr/local/bin/kubeman-context-shell
 COPY --chmod=755 docker/aws-discovery-api.py /usr/local/bin/kubeman-aws-discovery
 COPY --chmod=644 docker/kubeman_connections.py /usr/local/bin/kubeman_connections.py
+COPY --chmod=644 docker/kubeman_k8s.py /usr/local/bin/kubeman_k8s.py
 COPY --chmod=755 docker/bootstrap-api.py /usr/local/bin/kubeman-bootstrap
 
 USER operator

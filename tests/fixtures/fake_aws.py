@@ -67,7 +67,12 @@ def forward(listen_port, host, port):
 
     while True:
         client, _ = server.accept()
-        upstream = socket.create_connection((host, port))
+        try:
+            upstream = socket.create_connection((host, port), timeout=5)
+            upstream.settimeout(None)
+        except OSError:  # Like the real plugin: the stream fails, the session stays.
+            client.close()
+            continue
         threading.Thread(target=pipe, args=(client, upstream), daemon=True).start()
         threading.Thread(target=pipe, args=(upstream, client), daemon=True).start()
 

@@ -451,8 +451,11 @@ class TunnelEndToEndTest(unittest.TestCase):
                                  "tunnel": {"mode": "ssm", "target": "i-0123456789abcdef0"}}, self.manager)
         self.assertEqual(result["warnings"], [])
         self.wait_up("prod")
-        outcome = self.km.test_connection("prod")
-        self.assertEqual(outcome, {"ok": True, "version": "v1.31.4-eks-test", "platform": "linux/amd64"})
+        outcome = self.km.test_connection("prod", self.manager)
+        self.assertTrue(outcome["ok"], outcome)
+        self.assertEqual(outcome["version"], "v1.31.4-eks-test")
+        self.assertEqual([(item["step"], item["ok"]) for item in outcome["steps"]][:3], [("Tunnel", True), ("Network", True), ("Authentication", True)])
+        self.assertIn("verified", outcome["steps"][1]["detail"])
         self.assertEqual(self.api.tokens[-1], "Bearer k8s-aws-v1.prod.file:kubeman-prod:AKIAIOSFODNN7EXAMPLE.")
 
         # The supervisor restarts a tunnel whose process dies.
@@ -461,6 +464,23 @@ class TunnelEndToEndTest(unittest.TestCase):
         self.assertTrue(wait_for(lambda: tunnel.restarts >= 1 or tunnel.state != "up", timeout=10))
         self.wait_up("prod")
         self.assertTrue(self.km.test_connection("prod")["ok"])
+
+    def test_diagnoses_a_bastion_that_cannot_reach_the_endpoint(self):
+        os.environ["FAKE_EKS_ENDPOINT"] = f"https://localhost:{free_port()}"  # nothing listens there
+        self.km.upsert({"clusterName": "prod", "region": "eu-central-1", "profile": "default",
+                        "tunnel": {"mode": "ssm", "target": "i-0123456789abcdef0"}}, self.manager)
+        self.wait_up("prod")
+        outcome = self.km.test_connection("prod", self.manager)
+        self.assertFalse(outcome["ok"])
+        self.assertEqual([(item["step"], item["ok"]) for item in outcome["steps"]], [("Tunnel", True), ("Network", False)])
+        self.assertIn("bastion cannot reach", outcome["error"])
+
+    def test_diagnoses_a_private_endpoint_without_tunnel(self):
+        os.environ["FAKE_EKS_ENDPOINT"] = f"https://localhost:{free_port()}"
+        self.km.upsert({"clusterName": "prod", "region": "eu-central-1", "profile": "default"}, self.manager)
+        outcome = self.km.test_connection("prod", self.manager)
+        self.assertEqual(outcome["steps"][0]["step"], "Network")
+        self.assertFalse(outcome["ok"])
 
     def test_without_tls_server_name_the_certificate_does_not_match(self):
         self.km.upsert({"clusterName": "prod", "region": "eu-central-1", "profile": "default",
