@@ -348,6 +348,22 @@ class ClusterAccessTest(ConnectionTestCase):
             self.km.grant_access("prod", "root")
 
 
+class TerminalAwsTest(ConnectionTestCase):
+    def test_terminal_gets_each_connections_aws_identity(self):
+        self.km.upsert({"clusterName": "prod", "region": "eu-central-1", "profile": "ops",
+                        "roleArn": "arn:aws:iam::123456789012:role/eks-admin"})
+        self.km.upsert({"clusterName": "dev", "region": "us-east-1", "credentials": STATIC_KEYS})
+        env = json.loads(self.km.TERMINAL_ENV_FILE.read_text())
+        self.assertEqual(env["prod"]["AWS_PROFILE"], "kubeman-role-prod")
+        self.assertEqual(env["dev"]["AWS_PROFILE"], "kubeman-dev")  # the stored keys' own profile
+        self.assertEqual(env["dev"]["AWS_SHARED_CREDENTIALS_FILE"], str(self.km.AWS_CREDENTIALS_FILE))
+        self.assertEqual(env["dev"]["AWS_REGION"], "us-east-1")
+        config = self.km.TERMINAL_AWS_CONFIG.read_text()
+        self.assertIn("[profile kubeman-role-prod]\nrole_arn = arn:aws:iam::123456789012:role/eks-admin\nsource_profile = ops\n", config)
+        self.assertNotIn("aws_secret_access_key", config)
+        self.assertEqual(oct(self.km.TERMINAL_ENV_FILE.stat().st_mode & 0o777), "0o600")
+
+
 class KubeconfigViewTest(ConnectionTestCase):
     def test_view_shows_the_tunnel_port_and_parses_as_yaml(self):
         self.km.upsert({"clusterName": "prod", "region": "eu-central-1", "profile": "ops",

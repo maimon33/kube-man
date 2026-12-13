@@ -3,9 +3,13 @@
 
 Supports what kubeman_k8s.py runs:
   --kubeconfig F --context C [--request-timeout T] get <kinds> (-A | -n NS) -o json
+  ... get <kind> <name> -n NS -o json|yaml
   ... get --raw /version | /apis/metrics.k8s.io/v1beta1/[namespaces/NS/]pods
+  ... logs POD -n NS [-c C] [--previous] --tail=N --timestamps
+  ... rollout restart|undo, scale, delete pod, create job --from=cronjob/X
 The context must exist in the kubeconfig. FAKE_KUBECTL_FORBID=nodes makes that
-kind fail like an RBAC denial; FAKE_KUBECTL_NO_METRICS=1 hides metrics-server.
+kind fail like an RBAC denial; FAKE_KUBECTL_NO_METRICS=1 hides metrics-server;
+FAKE_KUBECTL_READONLY=1 refuses every change; FAKE_KUBECTL_LOG records changes.
 """
 import json
 import os
@@ -25,11 +29,39 @@ def meta(name, namespace=None, labels=None, owner=None, created="2026-12-12T14:0
     return item
 
 
-def pod(name, namespace, labels, owner, ready=True, waiting=None, restarts=0, phase="Running"):
-    state = {"waiting": {"reason": waiting}} if waiting else {"running": {}}
+def pod(name, namespace, labels, owner, ready=True, waiting=None, restarts=0, phase="Running", spec=None, last=None):
+    state = {"waiting": {"reason": waiting, "message": "back-off 5m0s restarting failed container"}} if waiting else {"running": {"startedAt": "2026-12-12T15:00:00Z"}}
+    status = {"name": "app", "ready": ready, "restartCount": restarts, "state": state, "image": (spec or APP)["containers"][0].get("image", "")}
+    if last:
+        status["lastState"] = {"terminated": {"reason": last, "exitCode": 137, "finishedAt": "2026-12-12T17:58:00Z"}}
     return {"kind": "Pod", "metadata": meta(name, namespace, labels, owner),
-            "spec": {"nodeName": "ip-10-0-4-21", "containers": [{"name": "app"}]},
-            "status": {"phase": phase, "containerStatuses": [{"name": "app", "ready": ready, "restartCount": restarts, "state": state}]}}
+            "spec": {"nodeName": "ip-10-0-4-21", **(spec or APP)},
+            "status": {"phase": phase, "podIP": "10.0.4.99", "qosClass": "Burstable", "containerStatuses": [status],
+                       "conditions": [{"type": "PodScheduled", "status": "True"}]}}
+
+
+def template(labels, spec):
+    return {"metadata": {"labels": labels}, "spec": spec}
+
+
+APP = {"containers": [{"name": "app", "image": "public.ecr.aws/nginx/nginx:1.27"}]}
+PAYMENTS = {"serviceAccountName": "payments", "containers": [{
+    "name": "app", "image": "123456789012.dkr.ecr.eu-central-1.amazonaws.com/payments:latest", "ports": [{"containerPort": 8080}],
+    "env": [{"name": "DB_HOST", "value": "payments-db.cluster-abc123xyz.eu-central-1.rds.amazonaws.com"},
+            {"name": "QUEUE_URL", "value": "https://sqs.eu-central-1.amazonaws.com/123456789012/payment-events"},
+            {"name": "ORDERS_URL", "value": "http://orders/api"},
+            {"name": "DB_PASSWORD", "valueFrom": {"secretKeyRef": {"name": "payments-db", "key": "password"}}}],
+    "envFrom": [{"configMapRef": {"name": "payments-config"}}]}]}
+ORDERS = {"containers": [{
+    "name": "app", "image": "123456789012.dkr.ecr.eu-central-1.amazonaws.com/orders:1.4.2", "ports": [{"containerPort": 80}],
+    "readinessProbe": {"httpGet": {"path": "/healthz", "port": 80}},
+    "resources": {"requests": {"cpu": "100m", "memory": "128Mi"}, "limits": {"memory": "256Mi"}},
+    "env": [{"name": "UPLOADS_BUCKET", "value": "shop-uploads"}, {"name": "PAYMENTS_HOST", "value": "payments.shop.svc.cluster.local"},
+            {"name": "STRIPE_API", "value": "https://api.stripe.com/v1"}]}]}
+REDIS = {"containers": [{"name": "app", "image": "redis:7.2", "resources": {"requests": {"cpu": "50m"}, "limits": {"memory": "1Gi"}}}],
+         "volumes": []}
+REPORT = {"restartPolicy": "Never", "containers": [{"name": "app", "image": "reports:2.0", "env": [
+    {"name": "REPORTS_TABLE", "value": "arn:aws:dynamodb:eu-central-1:123456789012:table/reports"}]}]}
 
 
 CLUSTER = [
@@ -38,23 +70,46 @@ CLUSTER = [
     {"kind": "Namespace", "metadata": meta("shop")},
     {"kind": "Node", "metadata": meta("ip-10-0-4-21"), "status": {"conditions": [{"type": "Ready", "status": "True"}]}},
     {"kind": "Node", "metadata": meta("ip-10-0-5-88"), "status": {"conditions": [{"type": "Ready", "status": "False"}]}},
-    {"kind": "ReplicaSet", "metadata": meta("payments-api-6fb4d", "shop", owner=("Deployment", "payments-api"))},
+    {"kind": "ReplicaSet", "metadata": {**meta("payments-api-6fb4d", "shop", owner=("Deployment", "payments-api")), "annotations": {"deployment.kubernetes.io/revision": "3"}},
+     "spec": {"template": template({"app": "payments"}, PAYMENTS)}, "status": {"replicas": 1}},
     {"kind": "ReplicaSet", "metadata": meta("orders-api-79cc8", "shop", owner=("Deployment", "orders-api"))},
     {"kind": "ReplicaSet", "metadata": meta("coredns-6b95", "kube-system", owner=("Deployment", "coredns"))},
-    pod("payments-api-6fb4d-x2kq9", "shop", {"app": "payments"}, ("ReplicaSet", "payments-api-6fb4d"), ready=False, waiting="CrashLoopBackOff", restarts=7),
-    pod("orders-api-79cc8-mm2lp", "shop", {"app": "orders"}, ("ReplicaSet", "orders-api-79cc8")),
-    pod("orders-api-79cc8-q8zt4", "shop", {"app": "orders"}, ("ReplicaSet", "orders-api-79cc8")),
-    pod("redis-0", "shop", {"app": "redis"}, ("StatefulSet", "redis")),
+    pod("payments-api-6fb4d-x2kq9", "shop", {"app": "payments"}, ("ReplicaSet", "payments-api-6fb4d"), ready=False, waiting="CrashLoopBackOff", restarts=7, spec=PAYMENTS, last="OOMKilled"),
+    pod("orders-api-79cc8-mm2lp", "shop", {"app": "orders"}, ("ReplicaSet", "orders-api-79cc8"), spec=ORDERS),
+    pod("orders-api-79cc8-q8zt4", "shop", {"app": "orders"}, ("ReplicaSet", "orders-api-79cc8"), spec=ORDERS),
+    pod("redis-0", "shop", {"app": "redis"}, ("StatefulSet", "redis"), spec={**REDIS, "volumes": [{"name": "data", "persistentVolumeClaim": {"claimName": "data-redis-0"}}]}),
     pod("migrate-29384", "shop", {"job": "migrate"}, ("Job", "migrate"), ready=False, phase="Succeeded"),
     pod("coredns-6b95-8xk2p", "kube-system", {"k8s-app": "kube-dns"}, ("ReplicaSet", "coredns-6b95")),
-    {"kind": "Deployment", "metadata": meta("payments-api", "shop"), "spec": {"replicas": 1}, "status": {"readyReplicas": 0}},
-    {"kind": "Deployment", "metadata": meta("orders-api", "shop"), "spec": {"replicas": 2}, "status": {"readyReplicas": 2}},
-    {"kind": "Deployment", "metadata": meta("coredns", "kube-system"), "spec": {"replicas": 1}, "status": {"readyReplicas": 1}},
-    {"kind": "StatefulSet", "metadata": meta("redis", "shop"), "spec": {"replicas": 1}, "status": {"readyReplicas": 1}},
-    {"kind": "DaemonSet", "metadata": meta("aws-node", "kube-system"), "spec": {}, "status": {"desiredNumberScheduled": 2, "numberReady": 2}},
+    {"kind": "Deployment", "metadata": {**meta("payments-api", "shop"), "annotations": {"deployment.kubernetes.io/revision": "3"}},
+     "spec": {"replicas": 1, "selector": {"matchLabels": {"app": "payments"}}, "strategy": {"type": "RollingUpdate"}, "template": template({"app": "payments"}, PAYMENTS)},
+     "status": {"readyReplicas": 0, "updatedReplicas": 1, "availableReplicas": 0,
+                "conditions": [{"type": "Progressing", "status": "False", "reason": "ProgressDeadlineExceeded", "message": "ReplicaSet \"payments-api-6fb4d\" has timed out progressing."}]}},
+    {"kind": "Deployment", "metadata": meta("orders-api", "shop"), "spec": {"replicas": 2, "selector": {"matchLabels": {"app": "orders"}}, "template": template({"app": "orders"}, ORDERS)},
+     "status": {"readyReplicas": 2, "updatedReplicas": 2, "availableReplicas": 2}},
+    {"kind": "Deployment", "metadata": meta("coredns", "kube-system"), "spec": {"replicas": 1, "template": template({"k8s-app": "kube-dns"}, APP)}, "status": {"readyReplicas": 1}},
+    {"kind": "StatefulSet", "metadata": meta("redis", "shop"), "spec": {"replicas": 1, "template": template({"app": "redis"}, REDIS),
+     "volumeClaimTemplates": [{"metadata": {"name": "data"}, "spec": {"resources": {"requests": {"storage": "10Gi"}}}}]}, "status": {"readyReplicas": 1}},
+    {"kind": "DaemonSet", "metadata": meta("aws-node", "kube-system"), "spec": {"template": template({"k8s-app": "aws-node"}, APP)}, "status": {"desiredNumberScheduled": 2, "numberReady": 2}},
+    {"kind": "ReplicaSet", "metadata": {**meta("payments-api-5d7f9", "shop", owner=("Deployment", "payments-api")), "annotations": {"deployment.kubernetes.io/revision": "2"}},
+     "spec": {"template": template({"app": "payments"}, {"containers": [{"name": "app", "image": "payments:1.9.0"}]})}, "status": {"replicas": 0}},
+    {"kind": "CronJob", "metadata": meta("nightly-report", "shop"), "spec": {"schedule": "0 2 * * *", "jobTemplate": {"spec": {"template": template({"job": "report"}, REPORT)}}},
+     "status": {"lastScheduleTime": "2026-12-12T02:00:00Z"}},
+    {"kind": "Job", "metadata": meta("nightly-report-29000", "shop", owner=("CronJob", "nightly-report")), "spec": {"template": template({"job": "report"}, REPORT)}, "status": {"succeeded": 1}},
+    {"kind": "Job", "metadata": meta("migrate", "shop"), "spec": {"template": template({"job": "migrate"}, APP)}, "status": {"succeeded": 1}},
+    {"kind": "ConfigMap", "metadata": meta("payments-config", "shop"), "data": {"REDIS_URL": "rediss://master.sessions.abc123.euc1.cache.amazonaws.com:6379", "LOG_LEVEL": "info"}},
+    {"kind": "ServiceAccount", "metadata": {**meta("payments", "shop"), "annotations": {"eks.amazonaws.com/role-arn": "arn:aws:iam::123456789012:role/payments-irsa"}}},
+    {"kind": "PersistentVolumeClaim", "metadata": {**meta("data-redis-0", "shop"), "annotations": {"volume.kubernetes.io/storage-provisioner": "ebs.csi.aws.com"}},
+     "spec": {"storageClassName": "gp3", "accessModes": ["ReadWriteOnce"], "volumeName": "pvc-123"}, "status": {"phase": "Bound", "capacity": {"storage": "10Gi"}}},
+    {"kind": "PersistentVolumeClaim", "metadata": meta("scratch", "shop"), "spec": {"storageClassName": "gp3", "resources": {"requests": {"storage": "5Gi"}}}, "status": {"phase": "Pending"}},
+    {"kind": "HorizontalPodAutoscaler", "metadata": meta("orders-api", "shop"), "spec": {"minReplicas": 2, "maxReplicas": 6, "scaleTargetRef": {"kind": "Deployment", "name": "orders-api"}},
+     "status": {"currentReplicas": 2, "desiredReplicas": 2}},
     {"kind": "Service", "metadata": meta("payments", "shop"), "spec": {"type": "ClusterIP", "clusterIP": "172.20.1.10", "selector": {"app": "payments"}, "ports": [{"port": 80, "targetPort": 8080, "protocol": "TCP"}]}},
     {"kind": "Service", "metadata": meta("orders", "shop"), "spec": {"type": "ClusterIP", "clusterIP": "172.20.1.11", "selector": {"app": "orders"}, "ports": [{"port": 80, "targetPort": 80, "protocol": "TCP"}]}},
     {"kind": "Service", "metadata": meta("redis", "shop"), "spec": {"type": "ClusterIP", "clusterIP": "None", "selector": {"app": "redis"}, "ports": [{"port": 6379, "protocol": "TCP"}]}},
+    {"kind": "Service", "metadata": {**meta("orders-public", "shop"), "annotations": {"service.beta.kubernetes.io/aws-load-balancer-type": "external", "service.beta.kubernetes.io/aws-load-balancer-nlb-target-type": "ip"}},
+     "spec": {"type": "LoadBalancer", "selector": {"app": "orders"}, "ports": [{"port": 443, "targetPort": 80, "protocol": "TCP"}]},
+     "status": {"loadBalancer": {"ingress": [{"hostname": "k8s-shop-orders-abc.elb.eu-central-1.amazonaws.com"}]}}},
+    {"kind": "Service", "metadata": meta("legacy-db", "shop"), "spec": {"type": "ExternalName", "externalName": "legacy.c9abc.eu-central-1.rds.amazonaws.com"}},
     {"kind": "Service", "metadata": meta("kube-dns", "kube-system"), "spec": {"type": "ClusterIP", "clusterIP": "172.20.0.10", "selector": {"k8s-app": "kube-dns"}, "ports": [{"port": 53, "protocol": "UDP"}]}},
     {"kind": "Ingress", "metadata": meta("public", "shop"), "spec": {"ingressClassName": "alb", "rules": [
         {"host": "shop.example.com", "http": {"paths": [{"path": "/pay", "backend": {"service": {"name": "payments"}}},
@@ -68,7 +123,9 @@ CLUSTER = [
      "involvedObject": {"kind": "Pod", "name": "coredns-6b95-8xk2p"}, "eventTime": "2026-12-12T17:50:00.000000Z"},
 ]
 KINDS = {"namespaces": "Namespace", "nodes": "Node", "pods": "Pod", "replicasets": "ReplicaSet", "deployments": "Deployment",
-         "statefulsets": "StatefulSet", "daemonsets": "DaemonSet", "services": "Service", "ingresses": "Ingress", "events": "Event"}
+         "statefulsets": "StatefulSet", "daemonsets": "DaemonSet", "services": "Service", "ingresses": "Ingress", "events": "Event",
+         "jobs": "Job", "cronjobs": "CronJob", "configmaps": "ConfigMap", "serviceaccounts": "ServiceAccount",
+         "persistentvolumeclaims": "PersistentVolumeClaim", "horizontalpodautoscalers": "HorizontalPodAutoscaler"}
 CLUSTER_SCOPED = {"Namespace", "Node"}
 
 
@@ -105,8 +162,22 @@ def main():
             return 0
         print("Error from server (NotFound): the server could not find the requested resource", file=sys.stderr)
         return 1
+    verb = next((arg for arg in args if arg in ("get", "logs", "rollout", "scale", "delete", "create")), "get")
+    if verb != "get":
+        return change(args, verb)
     rest = args[args.index("get") + 1:]
     kinds = [KINDS[name] for name in rest[0].split(",")]
+    if len(rest) > 1 and not rest[1].startswith("-"):  # get <kind> <name>
+        found = [item for item in CLUSTER if item["kind"] == kinds[0] and item["metadata"]["name"] == rest[1]
+                 and item["metadata"].get("namespace") == option(rest, "-n")]
+        if not found:
+            print(f'Error from server (NotFound): {rest[0]} "{rest[1]}" not found', file=sys.stderr)
+            return 1
+        if option(rest, "-o") == "yaml":
+            print(f"apiVersion: v1\nkind: {kinds[0]}\nmetadata:\n  name: {rest[1]}\n  namespace: {option(rest, '-n')}\n")
+        else:
+            print(json.dumps(found[0]))
+        return 0
     namespace = option(rest, "-n")
     forbidden = set(filter(None, os.environ.get("FAKE_KUBECTL_FORBID", "").split(",")))
     items, errors = [], []
@@ -121,6 +192,35 @@ def main():
     for error in errors:
         print(error, file=sys.stderr)
     return 1 if errors else 0
+
+
+def change(args, verb):
+    log = os.environ.get("FAKE_KUBECTL_LOG")
+    rest = args[args.index(verb):]
+    if verb == "logs":
+        name, namespace = rest[1], option(rest, "-n")
+        target = next((item for item in CLUSTER if item["kind"] == "Pod" and item["metadata"]["name"] == name
+                       and item["metadata"]["namespace"] == namespace), None)
+        if not target:
+            print(f'Error from server (NotFound): pods "{name}" not found', file=sys.stderr)
+            return 1
+        if "--previous" in rest and not target["status"]["containerStatuses"][0].get("restartCount"):
+            print(f'Error from server (BadRequest): previous terminated container "app" in pod "{name}" not found', file=sys.stderr)
+            return 1
+        tail = int(next(arg.split("=")[1] for arg in rest if arg.startswith("--tail=")))
+        lines = [f"2026-12-12T17:{i // 60:02d}:{i % 60:02d}Z {'previous ' if '--previous' in rest else ''}line {i}" for i in range(500)]
+        print("\n".join(lines[-tail:]))
+        return 0
+    if os.environ.get("FAKE_KUBECTL_READONLY"):
+        print(f'Error from server (Forbidden): deployments.apps "x" is forbidden: User "kubeman" cannot patch resource', file=sys.stderr)
+        return 1
+    if log:
+        with open(log, "a") as handle:
+            handle.write(json.dumps(rest) + "\n")
+    messages = {"rollout": f"{rest[2]} {'restarted' if rest[1] == 'restart' else 'rolled back'}", "scale": f"{rest[1]} scaled",
+                "delete": f'pod "{rest[2]}" deleted', "create": f"job.batch/{rest[2]} created"}
+    print(messages[verb])
+    return 0
 
 
 if __name__ == "__main__":

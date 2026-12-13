@@ -53,6 +53,17 @@ else
   fi
 fi
 
+# `aws` in the terminal acts as the connection (same keys/profile/role as kubectl).
+terminal_aws="$working_dir/terminal-aws.json"
+if [[ -n "${KUBEMAN_CONTEXT:-}" && -f "$terminal_aws" ]] \
+  && jq -e --arg c "$KUBEMAN_CONTEXT" 'has($c)' "$terminal_aws" >/dev/null 2>&1; then
+  while IFS='=' read -r key value; do
+    [[ "$key" =~ ^AWS_[A-Z_]+$ ]] && export "$key=$value"
+  done < <(jq -r --arg c "$KUBEMAN_CONTEXT" '.[$c] | to_entries[] | select(.key | startswith("AWS_")) | "\(.key)=\(.value)"' "$terminal_aws")
+  export KUBEMAN_EKS_CLUSTER="$(jq -r --arg c "$KUBEMAN_CONTEXT" '.[$c].clusterName' "$terminal_aws")"
+  printf '\033[38;5;244mKubeMan: aws CLI uses profile %s (%s)\033[0m\n' "$AWS_PROFILE" "$AWS_REGION"
+fi
+
 # Say how kubectl reaches this cluster, and check a tunnel's port from here
 # (the terminal reaches tunnels over the network, at kubeman-aws:<port>).
 server="$(kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}' 2>/dev/null || true)"

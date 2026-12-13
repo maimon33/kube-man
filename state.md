@@ -297,7 +297,29 @@ real shell, Google-identity RBAC.
   loading and shows "updated/failed Xs ago". A workspace-bar chip flags the selected
   connection's expired credentials.
 
+## Workload details, smarter flow, terminal tools (2026-12-13)
+
+- `docker/kubeman_k8s.py`: `detail` (insights from container states, events, template
+  config; revisions, HPA, IRSA), `logs`, `manifest` (YAML; kinds allow-listed, never
+  Secret), `act` (restart / scale 0–100 / rollback / delete pod / run CronJob; logged to
+  `actions.jsonl` with the user from the gateway's `X-KubeMan-User`), `history`. Overview
+  adds `insights`. Routes: `GET /_km/k8s/{overview,flow,detail,logs,manifest}`
+  (`resources:view`), `/events` (`events:view`), `POST /_km/k8s/action`
+  (`resources:manage`; the gateway strips any client-sent user header).
+- `docker/kubeman_flow.py` (pure): flow graph by direction (all / inbound / outbound),
+  workloads by pod-template selectors (scaled-to-zero still connect), LB / Ingress entries,
+  PVCs (EBS/EFS from the provisioner), dependencies from env / ConfigMaps / ExternalName,
+  service-to-service calls, HPA / IRSA / secret-ref badges, issues per node, system
+  namespaces hidden by default, 150-node cap (problems first).
+- Terminal: `write_terminal_aws` writes `~/.kubeman/aws-config` (mounted config + a
+  role profile per connection with a role) and `terminal-aws.json`; the context shell
+  exports `AWS_PROFILE/AWS_REGION/AWS_CONFIG_FILE/AWS_SHARED_CREDENTIALS_FILE`.
+- UI: `app/ClusterViews.tsx` (insights strip, workloads table, detail panel, flow view,
+  terminal command lists), `app/clusterData.ts` (polling hook), renew-credentials popup.
+
 ## Session log
+
+- 2026-12-13 — Workload detail panel with actions and logs; inbound/outbound flow with AWS dependencies and PVCs; terminal tool tabs and AWS identity; renew-credentials popup.
 
 - 2026-12-12 — Saved AWS credential sets; expiry estimate; clear expired/unauthorized/tunnel errors in tiles.
 - 2026-12-12 — Live Kubernetes/Flow/Events tiles; step-by-step connection test; terminal tunnel check.

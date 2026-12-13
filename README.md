@@ -120,6 +120,31 @@ snippet for doing it by hand. Beyond that, and for SSM: `ssm:StartSession` on th
 `AWS-StartPortForwardingSessionToRemoteHost` document, an SSM agent on the
 instance, and a route from it to the endpoint on 443.
 
+### Workloads, flow and the terminal
+
+- **Kubernetes tile**: a "needs attention" list (crash loops, OOM kills, pending pods,
+  unready workloads, not-ready nodes), then workloads or pods. Click any row for the
+  detail panel: insights, facts (IRSA role, volumes, autoscaler), containers with last exit
+  reasons and limits, pods, revisions, conditions, logs (live, previous run, filter,
+  download), events, YAML and the history of actions taken from KubeMan.
+- **Actions** (role permission `resources:manage`): rolling restart, scale, roll back a
+  Deployment to a revision, delete a pod, run a CronJob now. Each attempt is logged with
+  the signed-in user in `~/.kubeman/actions.jsonl` and shown under History. The cluster
+  identity needs write access for these (for example `AmazonEKSEditPolicy`).
+- **Resource flow**: *Inbound* (ingress / load balancer → service → workload), *Outbound*
+  (workload → in-cluster services it calls, AWS services and external APIs it uses, PVCs),
+  or both. Dependencies are read from environment variables, ConfigMaps a workload loads
+  (env, envFrom, mounted) and ExternalName services: RDS/Aurora, ElastiCache, MemoryDB,
+  DocumentDB, SQS, SNS, DynamoDB, S3, OpenSearch, MSK, Kinesis, Lambda, Secrets Manager,
+  and other `https://` hosts. Secret values are never read; secret references are counted.
+  Namespace chips, a "system namespaces" toggle, search and "problems only" narrow it;
+  click a box to trace its path, double-click for details.
+- **Terminal**: the kubectl / helm / aws tabs offer ready-made commands for the selected
+  cluster and namespace. `aws` in the terminal acts as the connection (same saved keys,
+  profile and role as kubectl), with `$KUBEMAN_EKS_CLUSTER` set.
+- When saved AWS keys expire or are rejected, a small "Renew credentials" card pops up
+  on the workspace: paste new keys there and every tunnel and view using them recovers.
+
 To use a different port, run `KUBEMAN_PORT=8080 docker compose up --build -d`
 (the redirect URI changes with it).
 

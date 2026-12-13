@@ -100,26 +100,28 @@
 		}
 	}
 
-	# Read-only cluster views for the console tiles (kubectl through the
-	# connection's kubeconfig and tunnel), served by kubeman-aws. GET only.
+	# Cluster views and actions for the console tiles (kubectl through the
+	# connection's kubeconfig and tunnel), served by kubeman-aws. Reads need
+	# resources:view (events: events:view); actions need resources:manage.
 	# Path matchers (not named ones) so they sort ahead of /_km/* below.
-	handle /_km/k8s/overview {
-		@not_get_overview not method GET
+	handle /_km/k8s/* {
+		@k8sView expression `{method} == "GET" && {path} in ["/_km/k8s/overview", "/_km/k8s/flow", "/_km/k8s/detail", "/_km/k8s/logs", "/_km/k8s/manifest"]`
+		@k8sEvents expression `{method} == "GET" && {path} == "/_km/k8s/events"`
+		@k8sAct expression `{method} == "POST" && {path} == "/_km/k8s/action"`
+		@k8sOther expression `!(({method} == "GET" && {path} in ["/_km/k8s/overview", "/_km/k8s/flow", "/_km/k8s/detail", "/_km/k8s/logs", "/_km/k8s/manifest", "/_km/k8s/events"]) || ({method} == "POST" && {path} == "/_km/k8s/action"))`
 		route {
-			respond @not_get_overview "Method not allowed" 405
-			forward_auth kubeman-bootstrap:7683 {
+			respond @k8sOther "Not found" 404
+			# Never trust a user header sent by the browser; actions get it from auth.
+			request_header -X-KubeMan-User
+			forward_auth @k8sView kubeman-bootstrap:7683 {
 				uri /auth/check?permission=resources:view
 			}
-			uri strip_prefix /_km
-			reverse_proxy kubeman-aws:7682
-		}
-	}
-	handle /_km/k8s/events {
-		@not_get_events not method GET
-		route {
-			respond @not_get_events "Method not allowed" 405
-			forward_auth kubeman-bootstrap:7683 {
+			forward_auth @k8sEvents kubeman-bootstrap:7683 {
 				uri /auth/check?permission=events:view
+			}
+			forward_auth @k8sAct kubeman-bootstrap:7683 {
+				uri /auth/check?permission=resources:manage
+				copy_headers X-KubeMan-User
 			}
 			uri strip_prefix /_km
 			reverse_proxy kubeman-aws:7682

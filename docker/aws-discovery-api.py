@@ -197,14 +197,24 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError as error:
                 return self.respond(400, {"error": str(error)})
         url = urlparse(self.path)
-        if url.path in ("/k8s/overview", "/k8s/events"):
-            # Read-only views for the console tiles (permission checked by the gateway).
-            query = parse_qs(url.query)
-            context = (query.get("context") or [""])[0]
-            namespace = (query.get("namespace") or [""])[0]
+        if url.path.startswith("/k8s/"):
+            # Cluster views for the console tiles (permission checked by the gateway).
+            query = {key: values[0] for key, values in parse_qs(url.query).items()}
+            context, namespace = query.get("context", ""), query.get("namespace", "")
+            views = {
+                "/k8s/overview": lambda: k8s.overview(context, namespace),
+                "/k8s/events": lambda: k8s.events(context, namespace),
+                "/k8s/flow": lambda: k8s.flow(context, namespace, query.get("direction", "all"), query.get("system", "hide") != "show"),
+                "/k8s/detail": lambda: k8s.detail(context, namespace, query.get("kind", ""), query.get("name", "")),
+                "/k8s/logs": lambda: k8s.logs(context, namespace, query.get("pod", ""), query.get("container", ""),
+                                              query.get("previous") == "1", query.get("tail", 300)),
+                "/k8s/manifest": lambda: k8s.manifest(context, namespace, query.get("kind", ""), query.get("name", "")),
+            }
+            view = views.get(url.path)
+            if not view:
+                return self.respond(404, {"error": "Not found"})
             try:
-                view = k8s.overview if url.path == "/k8s/overview" else k8s.events
-                return self.respond(200, view(context, namespace))
+                return self.respond(200, view())
             except ValueError as error:
                 return self.respond(400, {"error": str(error), **getattr(error, "details", {})})
             except Exception:
@@ -225,6 +235,10 @@ class Handler(BaseHTTPRequestHandler):
             "/connections/test": lambda payload: connections.test_connection(str(payload.get("context", "")), TUNNELS),
             "/connections/instances": connections.list_instances,
             "/connections/refresh": lambda payload: connections.refresh(str(payload.get("context", "")), TUNNELS),
+            "/k8s/action": lambda payload: k8s.act(
+                str(payload.get("context", "")), str(payload.get("namespace", "")), str(payload.get("kind", "")),
+                str(payload.get("name", "")), str(payload.get("action", "")), user=self.headers.get("X-KubeMan-User", ""),
+                replicas=payload.get("replicas"), revision=payload.get("revision")),
             "/connections/grant": lambda payload: connections.grant_access(
                 str(payload.get("context", "")), str(payload.get("policy", "view")), str(payload.get("credentialId", ""))),
             # Saved AWS credential sets.
@@ -250,7 +264,7 @@ class Handler(BaseHTTPRequestHandler):
         except subprocess.TimeoutExpired:
             self.respond(400, {"error": "AWS did not respond in time"})
         except (ValueError, KeyError, RuntimeError) as error:
-            self.respond(400, {"error": str(error)})
+            self.respond(400, {"error": str(error), **getattr(error, "details", {})})
         except Exception:
             self.respond(500, {"error": "The request failed unexpectedly"})
 

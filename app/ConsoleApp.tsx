@@ -2,7 +2,9 @@
 
 import { type CSSProperties, type DragEvent as ReactDragEvent, type FormEvent, type PointerEvent as ReactPointerEvent, type RefObject, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-import { ADMIN_PERMISSIONS, ApiError, type User, api, can } from "./api";
+import { ADMIN_PERMISSIONS, type User, api, can } from "./api";
+import { ago, useClusterData } from "./clusterData";
+import { DetailPanel, FlowView, InsightsStrip, KIND_SHORT, type ObjectRef, type OverviewInsight, WorkloadsTable, terminalCommands } from "./ClusterViews";
 import { AuditPanel, InviteModal, RolesPanel, UsersPanel, useAccess } from "./AccessAdmin";
 
 type ModalType = "credential" | "connection" | "credset" | "kubeconfig" | "access";
@@ -40,12 +42,11 @@ type PodRow = { name: string; namespace: string; createdAt: string; phase: strin
 type WorkloadRow = { kind: string; name: string; namespace: string; createdAt: string; desired: number; ready: number; healthy: boolean };
 type ServiceRow = { name: string; namespace: string; createdAt: string; type: string; clusterIP: string; ports: string[]; external: string[] };
 type IngressRow = { name: string; namespace: string; createdAt: string; hosts: string[]; backends: string[]; address: string; className: string };
-type FlowNode = { id: string; kind: string; name: string; namespace: string; healthy: boolean; detail: string };
 type ClusterOverview = {
   context: string; namespace: string; fetchedAt: string; namespaces: string[]; nodes: { total: number; ready: number };
   summary: { pods: number; podsHealthy: number; workloads: number; workloadsHealthy: number; services: number; ingresses: number };
   pods: PodRow[]; podsTruncated: boolean; workloads: WorkloadRow[]; services: ServiceRow[]; ingresses: IngressRow[];
-  metrics: boolean; flow: { nodes: FlowNode[]; edges: { from: string; to: string }[]; truncated: boolean }; warnings: string[];
+  metrics: boolean; insights: OverviewInsight[]; insightTotal: number; warnings: string[];
 };
 type ClusterEvent = { type: string; reason: string; message: string; kind: string; name: string; namespace: string; count: number; time: string };
 type ClusterEvents = { events: ClusterEvent[]; total: number; warnings: number; fetchedAt: string; errors: string[] };
@@ -105,6 +106,9 @@ export default function ConsoleApp({ user }: { user: User }) {
   const [credsets, setCredsets] = useState<Credset[]>([]);
   const [credsetDraft, setCredsetDraft] = useState<Credset | null>(null);
   const [connectionContext, setConnectionContext] = useState("");
+  // The object open in the detail panel, and the terminal's command palette.
+  const [detailTarget, setDetailTarget] = useState<ObjectRef | null>(null);
+  const [terminalTool, setTerminalTool] = useState("bash");
   // Re-render twice a minute so "updated 40s ago" / "expires in 12m" stay current.
   const [, setClock] = useState(0);
   useEffect(() => {
@@ -244,6 +248,12 @@ export default function ConsoleApp({ user }: { user: User }) {
     URL.revokeObjectURL(link.href);
   }
 
+  // Renew-credentials popup: the first broken credential (the selected cluster's first); "Later" hides it for 20 minutes.
+  const [snoozed, setSnoozed] = useState<Record<string, number>>({});
+  const liveCredentialId = String(overview.details.credentialId ?? clusterEvents.details.credentialId ?? "");
+  const renewList = useMemo(() => renewCandidates(credsets, connections, selectedCluster, liveCredentialId), [credsets, connections, selectedCluster, liveCredentialId]);
+  const renewTarget = renewList.find((item) => !isSnoozed(snoozed[item.key]));
+
   const openAccess = (context: string) => { setConnectionContext(context); setModal("access"); };
   const liveFix = { credentials: fixCredentials, admin: () => setSection("admin"), access: () => openAccess(liveContext), canFixCredentials: can(user, "credentials:manage") };
   const credentialAlert = selectedConnection?.auth === "credentials" && selectedConnection.credentialStatus && ["expired", "invalid"].includes(selectedConnection.credentialStatus)
@@ -261,6 +271,23 @@ export default function ConsoleApp({ user }: { user: User }) {
 
   function notify(message: string) {
     setToastMessage({ text: message });
+  }
+
+  /** Type a command into the live terminal (opening the tile if needed); run it or leave it to finish. */
+  function runInTerminal(command: string, run: boolean) {
+    if (!can(user, "terminal:use")) return;
+    if (!visibleTiles.includes("terminal")) addTile("terminal");
+    setCollapsed((current) => { const next = new Set(current); next.delete("terminal"); return next; });
+    setMobileTile("terminal");
+    setDetailTarget(null);
+    let attempts = 0;
+    const tryType = () => {
+      if (typeIntoTerminal(terminalFrame, command + (run ? "\r" : ""))) { terminalIn(terminalFrame)?.focus(); return; }
+      if (++attempts < 12) { window.setTimeout(tryType, 500); return; }
+      navigator.clipboard?.writeText(command).catch(() => undefined);
+      notify("The terminal isn’t ready — the command was copied instead");
+    };
+    window.setTimeout(tryType, 50);
   }
 
   function choosePalette(nextPalette: string) {
@@ -556,19 +583,21 @@ export default function ConsoleApp({ user }: { user: User }) {
           <Pane {...movementProps("resources")} id="resources" title="Kubernetes" subtitle={liveContext ? `${liveContext} · ${namespace || "all namespaces"}${overview.at ? ` · ${overview.error ? "failed" : "updated"} ${ago(new Date(overview.at).toISOString())} ago` : ""}` : selectedCluster} collapsed={collapsed.has("resources")} toggle={togglePane} remove={removeTile} actions={<><div className="segmented">{["Workloads", "Network", "AWS infra"].map((scope) => <button key={scope} className={resourceScope === scope ? "active" : ""} onClick={() => setResourceScope(scope)}>{scope}</button>)}</div>{liveContext && <NamespaceSelect value={namespace} options={overview.data?.namespaces ?? []} onChange={chooseNamespace} />}<button className={`tiny-btn ${overview.refreshing ? "spinning" : ""}`} title={overview.at ? `Refresh (updated ${ago(new Date(overview.at).toISOString())} ago)` : "Refresh"} aria-label="Refresh" onClick={() => setDataRevision((revision) => revision + 1)}>↻</button></>}>
             {resourceScope === "AWS infra" ? <AwsInfrastructure cluster={selectedClusterDetails} openAdmin={() => setSection("admin")} />
               : !liveContext ? noKubeconfig
-                : <LiveState data={overview} what="cluster" retry={() => setDataRevision((revision) => revision + 1)} fix={liveFix}>{overview.data && <ResourcesView data={overview.data} scope={resourceScope} allNamespaces={!namespace} />}</LiveState>}
+                : <LiveState data={overview} what="cluster" retry={() => setDataRevision((revision) => revision + 1)} fix={liveFix}>{overview.data && <ResourcesView data={overview.data} scope={resourceScope} allNamespaces={!namespace} open={setDetailTarget} />}</LiveState>}
           </Pane>}
 
           {visibleTiles.includes("terminal") &&
           <Pane {...movementProps("terminal")} id="terminal" title="Terminal" subtitle={<><i className="live-dot" /> live · {selectedCluster}</>} terminal collapsed={collapsed.has("terminal")} toggle={togglePane} remove={removeTile} actions={<><span className="shell-badge">non-root</span><button className="tiny-btn" onClick={() => setShellRevision((revision) => revision + 1)}>↻</button></>}>
-            <div className="terminal-tabs"><span className="term-tab active">bash</span><span className="term-tool">kubectl</span><span className="term-tool">helm</span><span className="term-tool">aws</span></div>
+            <div className="terminal-tabs">{["bash", "kubectl", "helm", "aws"].map((tool) => <button key={tool} className={tool === terminalTool ? "term-tab active" : "term-tool"} title={tool === "bash" ? "Plain shell" : `Ready-made ${tool} commands for ${selectedCluster}${namespace ? ` / ${namespace}` : ""}`} onClick={() => setTerminalTool(tool)}>{tool}</button>)}</div>
+            {terminalTool !== "bash" && <div className="terminal-commands">{terminalCommands(terminalTool, namespace).map((item) => <button key={item.label} title={item.command} onClick={() => runInTerminal(item.command, item.run)}>{item.label}</button>)}</div>}
             <div className="terminal-live">{shellUrl ? <iframe ref={terminalFrame} className="terminal-frame" src={shellUrl} title="KubeMan live Bash terminal" allow="clipboard-read; clipboard-write" /> : <div className="terminal-loading">Connecting to shell…</div>}</div>
             {shellUrl && <TouchTerminalBar frame={terminalFrame} revision={`${selectedCluster}:${shellRevision}`} notify={notify} />}
           </Pane>}
 
           {visibleTiles.includes("flow") &&
-          <Pane {...movementProps("flow")} id="flow" title="Resource flow" subtitle={liveContext ? `Ingress → Service → workload · ${namespace || "all namespaces"}` : "Ingress → Service → workload"} collapsed={collapsed.has("flow")} toggle={togglePane} remove={removeTile} actions={<>{liveContext && <NamespaceSelect value={namespace} options={overview.data?.namespaces ?? []} onChange={chooseNamespace} />}<button className={`tiny-btn ${overview.refreshing ? "spinning" : ""}`} title={overview.at ? `Refresh (updated ${ago(new Date(overview.at).toISOString())} ago)` : "Refresh"} aria-label="Refresh" onClick={() => setDataRevision((revision) => revision + 1)}>↻</button></>}>
-            {!liveContext ? noKubeconfig : <LiveState data={overview} what="cluster" retry={() => setDataRevision((revision) => revision + 1)} fix={liveFix}>{overview.data && <FlowGraph flow={overview.data.flow} allNamespaces={!namespace} />}</LiveState>}
+          <Pane {...movementProps("flow")} id="flow" title="Resource flow" subtitle={liveContext ? `traffic in · dependencies out · ${namespace || "all namespaces"}` : "traffic in · dependencies out"} collapsed={collapsed.has("flow")} toggle={togglePane} remove={removeTile} actions={<button className="tiny-btn" title="Refresh" aria-label="Refresh" onClick={() => setDataRevision((revision) => revision + 1)}>↻</button>}>
+            {!liveContext ? noKubeconfig : overview.error && !overview.data && String(overview.details.code ?? "") ? <LiveState data={overview} what="cluster" retry={() => setDataRevision((revision) => revision + 1)} fix={liveFix}>{null}</LiveState>
+              : <FlowView context={liveContext} namespace={namespace} namespaces={overview.data?.namespaces ?? []} chooseNamespace={chooseNamespace} revision={dataRevision} open={setDetailTarget} />}
           </Pane>}
 
           {visibleTiles.includes("events") &&
@@ -592,6 +621,8 @@ export default function ConsoleApp({ user }: { user: User }) {
         })}</nav>}
       </main>
 
+      {renewTarget && !modal && !detailTarget && <RenewPopup key={renewTarget.key} candidate={renewTarget} canManage={can(user, "credentials:manage")} later={() => setSnoozed((current) => ({ ...current, [renewTarget.key]: snoozeUntil(20) }))} editConnection={(item) => openConnection({ existing: item })} renewed={credsetDone} />}
+      {detailTarget && liveContext && <DetailPanel key={`${detailTarget.kind}/${detailTarget.namespace}/${detailTarget.name}`} context={liveContext} target={detailTarget} canManage={can(user, "resources:manage")} canTerminal={can(user, "terminal:use")} close={() => setDetailTarget(null)} open={setDetailTarget} runInTerminal={runInTerminal} notify={(message) => { notify(message); setDataRevision((revision) => revision + 1); }} />}
       {modalElement}
       {toast && <div className="toast">✓&nbsp;&nbsp;{toast}</div>}
     </div>
@@ -600,41 +631,6 @@ export default function ConsoleApp({ user }: { user: User }) {
 
 function Pane({ id, title, subtitle, collapsed, toggle, remove, actions, terminal, children, position, total, dragging, mobileActive, move, dragStart, dragEnd, drop }: { id: PaneId; title: string; subtitle: React.ReactNode; collapsed: boolean; toggle: (id: PaneId) => void; remove: (id: PaneId) => void; actions: React.ReactNode; terminal?: boolean; children: React.ReactNode; position: number; total: number; dragging: boolean; mobileActive: boolean; move: (id: PaneId, change: -1 | 1) => void; dragStart: (event: ReactDragEvent<HTMLElement>) => void; dragEnd: () => void; drop: () => void }) {
   return <section style={{ order: position }} className={`pane pane-position-${position} ${terminal ? "terminal-pane" : ""} ${collapsed ? "pane-collapsed" : ""} ${dragging ? "pane-dragging" : ""} ${mobileActive ? "mobile-active" : ""}`} onDragOver={(event) => { event.preventDefault(); event.dataTransfer.dropEffect = "move"; }} onDrop={(event) => { event.preventDefault(); drop(); }}><div className="pane-head"><span className="tile-drag" draggable onDragStart={dragStart} onDragEnd={dragEnd} role="button" tabIndex={0} aria-label={`Drag ${title} tile to a new position`} title="Drag to move tile">⠿</span><button className="pane-fold" onClick={() => toggle(id)} aria-label={`${collapsed ? "Expand" : "Collapse"} ${title}`}>{collapsed ? "›" : "⌄"}</button><span className="pane-title">{title}</span><span className="pane-subtitle">{subtitle}</span><div className="pane-actions"><span className="tile-move-controls"><button disabled={position <= 0} onClick={() => move(id, -1)} aria-label={`Move ${title} to previous position`} title="Move to previous position">←</button><button disabled={position >= total - 1} onClick={() => move(id, 1)} aria-label={`Move ${title} to next position`} title="Move to next position">→</button></span>{actions}<button className="tiny-btn pane-remove" onClick={() => remove(id)} aria-label={`Remove ${title} tile`}>×</button></div></div><div className="pane-content">{children}</div></section>;
-}
-
-/** Fetch a cluster view and keep it fresh. Data belongs to its URL, so switching
- * cluster or namespace never shows the previous one's numbers. */
-function useClusterData<T>(url: string, intervalMs: number, revision: number) {
-  const [state, setState] = useState<{ url: string; data: T | null; error: string; details: Record<string, unknown>; at: number; pending: boolean }>({ url: "", data: null, error: "", details: {}, at: 0, pending: false });
-  useEffect(() => {
-    if (!url) return;
-    let cancelled = false;
-    const load = () => {
-      if (document.hidden) return;
-      setState((current) => ({ ...current, pending: true }));
-      api<T>(url)
-        .then((data) => { if (!cancelled) setState({ url, data, error: "", details: {}, at: Date.now(), pending: false }); })
-        .catch((failure) => {
-          if (cancelled) return;
-          setState((current) => ({
-            url, data: current.url === url ? current.data : null, at: Date.now(), pending: false,
-            error: failure instanceof Error ? failure.message : "Request failed",
-            details: failure instanceof ApiError ? failure.details : {},
-          }));
-        });
-    };
-    // Deferred so the first request starts outside the effect body.
-    const first = window.setTimeout(load, 0);
-    const timer = intervalMs > 0 ? window.setInterval(load, intervalMs) : undefined;
-    const onVisible = () => { if (!document.hidden) load(); };
-    document.addEventListener("visibilitychange", onVisible);
-    return () => { cancelled = true; window.clearTimeout(first); window.clearInterval(timer); document.removeEventListener("visibilitychange", onVisible); };
-  }, [url, intervalMs, revision]);
-  const current = state.url === url;
-  return {
-    data: current ? state.data : null, error: current ? state.error : "", details: current ? state.details : {},
-    loading: Boolean(url) && !current, refreshing: Boolean(url) && state.pending, at: current ? state.at : 0,
-  };
 }
 
 type LiveData = { data: unknown; error: string; details: Record<string, unknown>; loading: boolean; refreshing: boolean };
@@ -684,17 +680,17 @@ function NamespaceSelect({ value, options, onChange }: { value: string; options:
   return <select className="ns-select" aria-label="Namespace" value={value} onChange={(event) => onChange(event.target.value)}><option value="">All namespaces</option>{list.map((name) => <option key={name} value={name}>{name}</option>)}</select>;
 }
 
-/** "42s", "5m", "3h", "12d" since an ISO time. */
-function ago(iso: string) {
-  const seconds = Math.max(0, Math.round((Date.now() - new Date(iso).getTime()) / 1000));
-  if (!iso || Number.isNaN(seconds)) return "—";
-  return seconds < 60 ? `${seconds}s` : seconds < 3600 ? `${Math.floor(seconds / 60)}m` : seconds < 86400 ? `${Math.floor(seconds / 3600)}h` : `${Math.floor(seconds / 86400)}d`;
-}
 
-const KIND_ICONS: Record<string, string> = { Pod: "P", Deployment: "D", StatefulSet: "ST", DaemonSet: "DS", Service: "SVC", Ingress: "IN", Job: "J", ReplicaSet: "RS" };
 
-function ResourcesView({ data, scope, allNamespaces }: { data: ClusterOverview; scope: string; allNamespaces: boolean }) {
+function ResourcesView({ data, scope, allNamespaces, open }: { data: ClusterOverview; scope: string; allNamespaces: boolean; open: (ref: ObjectRef) => void }) {
   const { summary } = data;
+  const [view, setView] = useState<"workloads" | "pods">(() => {
+    try { return window.localStorage.getItem("kubeman-workload-view") === "pods" ? "pods" : "workloads"; } catch { return "workloads"; }
+  });
+  function chooseView(value: "workloads" | "pods") {
+    setView(value);
+    try { window.localStorage.setItem("kubeman-workload-view", value); } catch { /* Storage unavailable. */ }
+  }
   return <>
     <div className="resource-summary">
       <div className="summary-item"><strong className={summary.podsHealthy < summary.pods ? "warn" : ""}>{summary.podsHealthy}/{summary.pods}</strong><span>Pods healthy</span></div>
@@ -703,65 +699,22 @@ function ResourcesView({ data, scope, allNamespaces }: { data: ClusterOverview; 
       <div className="summary-item"><strong className={data.nodes.ready < data.nodes.total ? "warn" : ""}>{data.nodes.total ? `${data.nodes.ready}/${data.nodes.total}` : "—"}</strong><span>Nodes ready</span></div>
     </div>
     {data.warnings.length > 0 && <div className="tile-banner" title={data.warnings.join("\n")}>Some resources are hidden by Kubernetes permissions: {data.warnings[0]}</div>}
-    {scope === "Network" ? <div className="resource-table">
+    {scope === "Network" ? <div className="resource-table clickable">
       <div className="table-row table-head"><span>Service</span><span>Type</span><span>Address</span><span>Ports</span></div>
-      {data.services.map((service) => <div className="table-row" key={`${service.namespace}/${service.name}`}><div className="resource-name"><span className="kind">SVC</span><span className="resource-label"><b>{service.name}</b>{allNamespaces && <small>{service.namespace}</small>}</span></div><span>{service.type}</span><span className="mono-cell" title={service.external.join(", ")}>{service.external[0] ?? service.clusterIP}</span><span className="mono-cell" title={service.ports.join(", ")}>{service.ports.join(", ") || "—"}</span></div>)}
-      {data.ingresses.map((ingress) => <div className="table-row" key={`ing/${ingress.namespace}/${ingress.name}`}><div className="resource-name"><span className="kind">IN</span><span className="resource-label"><b>{ingress.name}</b><small>{[allNamespaces ? ingress.namespace : "", ingress.hosts.join(", ")].filter(Boolean).join(" · ")}</small></span></div><span>Ingress{ingress.className ? ` (${ingress.className})` : ""}</span><span className="mono-cell" title={ingress.address}>{ingress.address || "—"}</span><span className="mono-cell">→ {ingress.backends.join(", ") || "—"}</span></div>)}
+      {data.services.map((service) => <button className="table-row" key={`${service.namespace}/${service.name}`} onClick={() => open({ kind: "Service", namespace: service.namespace, name: service.name })}><div className="resource-name"><span className="kind">SVC</span><span className="resource-label"><b>{service.name}</b>{allNamespaces && <small>{service.namespace}</small>}</span></div><span>{service.type}</span><span className="mono-cell" title={service.external.join(", ")}>{service.external[0] ?? service.clusterIP}</span><span className="mono-cell" title={service.ports.join(", ")}>{service.ports.join(", ") || "—"}</span></button>)}
+      {data.ingresses.map((ingress) => <button className="table-row" key={`ing/${ingress.namespace}/${ingress.name}`} onClick={() => open({ kind: "Ingress", namespace: ingress.namespace, name: ingress.name })}><div className="resource-name"><span className="kind">IN</span><span className="resource-label"><b>{ingress.name}</b><small>{[allNamespaces ? ingress.namespace : "", ingress.hosts.join(", ")].filter(Boolean).join(" · ")}</small></span></div><span>Ingress{ingress.className ? ` (${ingress.className})` : ""}</span><span className="mono-cell" title={ingress.address}>{ingress.address || "—"}</span><span className="mono-cell">→ {ingress.backends.join(", ") || "—"}</span></button>)}
       {!data.services.length && !data.ingresses.length && <div className="tile-state small"><p>No services here.</p></div>}
-    </div> : <div className="resource-table">
-      <div className="table-row table-head"><span>Pod</span><span>Status</span><span>{data.metrics ? "CPU · Mem" : "Ready"}</span><span>Age</span></div>
-      {data.pods.map((pod) => <div className="table-row" key={`${pod.namespace}/${pod.name}`} title={`${pod.namespace}/${pod.name}${pod.node ? ` on ${pod.node}` : ""}`}><div className="resource-name"><span className="kind">{KIND_ICONS[pod.ownerKind] ?? "P"}</span><span className="resource-label"><b>{pod.name}</b><small>{[allNamespaces ? pod.namespace : "", pod.owner ? `${pod.ownerKind.toLowerCase()}/${pod.owner}` : ""].filter(Boolean).join(" · ")}</small></span></div><span className={pod.healthy ? "status-ok" : pod.phase === "Pending" ? "status-warn" : "status-bad"}>{pod.status}{pod.restarts ? ` · ${pod.restarts}↻` : ""}</span><span className="mono-cell">{data.metrics ? (pod.cpuMillis !== null ? `${pod.cpuMillis}m · ${Math.round((pod.memoryBytes ?? 0) / 1048576)}Mi` : "—") : pod.ready}</span><span>{ago(pod.createdAt)}</span></div>)}
-      {!data.pods.length && <div className="tile-state small"><p>No pods in this namespace.</p></div>}
-      {data.podsTruncated && <div className="tile-banner">Showing the first {data.pods.length} pods (problems first). Pick a namespace to narrow it down.</div>}
-    </div>}
+    </div> : <>
+      <InsightsStrip insights={data.insights} total={data.insightTotal} open={open} />
+      <div className="view-chips"><button className={view === "workloads" ? "active" : ""} onClick={() => chooseView("workloads")}>Workloads {summary.workloads}</button><button className={view === "pods" ? "active" : ""} onClick={() => chooseView("pods")}>Pods {summary.pods}</button><span className="view-hint">Click a row for details, logs and actions</span></div>
+      {view === "workloads" ? <WorkloadsTable workloads={data.workloads} allNamespaces={allNamespaces} open={open} /> : <div className="resource-table clickable">
+        <div className="table-row table-head"><span>Pod</span><span>Status</span><span>{data.metrics ? "CPU · Mem" : "Ready"}</span><span>Age</span></div>
+        {data.pods.map((pod) => <button className="table-row" key={`${pod.namespace}/${pod.name}`} title={`${pod.namespace}/${pod.name}${pod.node ? ` on ${pod.node}` : ""}`} onClick={() => open({ kind: "Pod", namespace: pod.namespace, name: pod.name })}><div className="resource-name"><span className="kind">{KIND_SHORT[pod.ownerKind] ?? "P"}</span><span className="resource-label"><b>{pod.name}</b><small>{[allNamespaces ? pod.namespace : "", pod.owner ? `${pod.ownerKind.toLowerCase()}/${pod.owner}` : ""].filter(Boolean).join(" · ")}</small></span></div><span className={pod.healthy ? "status-ok" : pod.phase === "Pending" ? "status-warn" : "status-bad"}>{pod.status}{pod.restarts ? ` · ${pod.restarts}↻` : ""}</span><span className="mono-cell">{data.metrics ? (pod.cpuMillis !== null ? `${pod.cpuMillis}m · ${Math.round((pod.memoryBytes ?? 0) / 1048576)}Mi` : "—") : pod.ready}</span><span>{ago(pod.createdAt)}</span></button>)}
+        {!data.pods.length && <div className="tile-state small"><p>No pods in this namespace.</p></div>}
+        {data.podsTruncated && <div className="tile-banner">Showing the first {data.pods.length} pods (problems first). Pick a namespace to narrow it down.</div>}
+      </div>}
+    </>}
   </>;
-}
-
-const FLOW_COLUMNS = ["Ingress", "Service", "Workload"] as const;
-const FLOW_NODE = { width: 176, height: 46, columnGap: 64, rowGap: 14, pad: 16 };
-
-function FlowGraph({ flow, allNamespaces }: { flow: ClusterOverview["flow"]; allNamespaces: boolean }) {
-  // Phones start zoomed out so all three columns fit the screen.
-  const fit = typeof window !== "undefined" && window.matchMedia("(max-width: 760px)").matches ? 0.6 : 1;
-  const [scale, setScale] = useState(fit);
-  const [selected, setSelected] = useState("");
-  const columnOf = (node: FlowNode) => node.kind === "Ingress" ? 0 : node.kind === "Service" ? 1 : 2;
-  const columns = FLOW_COLUMNS.map((_, index) => flow.nodes.filter((node) => columnOf(node) === index));
-  const position = new Map<string, { x: number; y: number }>();
-  columns.forEach((nodes, column) => nodes.forEach((node, row) => position.set(node.id, {
-    x: FLOW_NODE.pad + column * (FLOW_NODE.width + FLOW_NODE.columnGap),
-    y: FLOW_NODE.pad + 22 + row * (FLOW_NODE.height + FLOW_NODE.rowGap),
-  })));
-  const width = FLOW_NODE.pad * 2 + 3 * FLOW_NODE.width + 2 * FLOW_NODE.columnGap;
-  const height = FLOW_NODE.pad * 2 + 22 + Math.max(1, ...columns.map((nodes) => nodes.length)) * (FLOW_NODE.height + FLOW_NODE.rowGap);
-  const chosen = flow.nodes.find((node) => node.id === selected);
-  const linked = new Set(flow.edges.filter((edge) => edge.from === selected || edge.to === selected).flatMap((edge) => [edge.from, edge.to]));
-  if (!flow.nodes.length) return <div className="tile-state"><span className="tile-state-icon">⌘</span><strong>Nothing to draw</strong><p>No services or ingresses in this namespace.</p></div>;
-  return <div className="flow-live">
-    <div className="flow-canvas">
-      <svg className="flow-svg" width={width * scale} height={height * scale} viewBox={`0 0 ${width} ${height}`} role="img" aria-label="Ingress to service to workload graph">
-        {FLOW_COLUMNS.map((label, column) => <text key={label} className="flow-col" x={FLOW_NODE.pad + column * (FLOW_NODE.width + FLOW_NODE.columnGap)} y={FLOW_NODE.pad + 8}>{label.toUpperCase()}{columns[column].length ? ` · ${columns[column].length}` : ""}</text>)}
-        {flow.edges.map((edge) => {
-          const from = position.get(edge.from); const to = position.get(edge.to);
-          if (!from || !to) return null;
-          const x1 = from.x + FLOW_NODE.width, y1 = from.y + FLOW_NODE.height / 2, x2 = to.x, y2 = to.y + FLOW_NODE.height / 2, mid = (x1 + x2) / 2;
-          return <path key={`${edge.from}>${edge.to}`} className={`flow-link ${selected && (edge.from === selected || edge.to === selected) ? "on" : selected ? "dim" : ""}`} d={`M${x1},${y1} C${mid},${y1} ${mid},${y2} ${x2},${y2}`} />;
-        })}
-        {flow.nodes.map((node) => {
-          const at = position.get(node.id);
-          if (!at) return null;
-          return <g key={node.id} className={`flow-box ${node.healthy ? "" : "bad"} ${selected === node.id ? "on" : selected && !linked.has(node.id) ? "dim" : ""}`} transform={`translate(${at.x},${at.y})`} onClick={() => setSelected((current) => current === node.id ? "" : node.id)} role="button" tabIndex={0} aria-label={`${node.kind} ${node.name}`} onKeyDown={(event) => { if (event.key === "Enter") setSelected(node.id); }}>
-            <rect width={FLOW_NODE.width} height={FLOW_NODE.height} rx="8" />
-            <text className="flow-name" x="12" y="19">{node.name.length > 22 ? `${node.name.slice(0, 21)}…` : node.name}</text>
-            <text className="flow-detail" x="12" y="34">{[node.kind, allNamespaces ? node.namespace : "", node.detail].filter(Boolean).join(" · ").slice(0, 34)}</text>
-          </g>;
-        })}
-      </svg>
-    </div>
-    <div className="flow-detail-bar"><span>{chosen ? <><b>{chosen.kind}</b> {chosen.namespace}/{chosen.name}{chosen.detail ? ` · ${chosen.detail}` : ""}{!chosen.healthy ? " · not ready" : ""}</> : flow.truncated ? "Large cluster: showing part of the graph. Pick a namespace to see all of it." : "Select a box to highlight its connections."}</span>
-      <span className="flow-tools"><button className="tiny-btn" title="Zoom out" aria-label="Zoom out" onClick={() => setScale((value) => Math.max(0.4, value - 0.15))}>−</button><button className="tiny-btn" title="Reset zoom" aria-label="Reset zoom" onClick={() => setScale(fit)}>◎</button><button className="tiny-btn" title="Zoom in" aria-label="Zoom in" onClick={() => setScale((value) => Math.min(1.8, value + 0.15))}>＋</button></span>
-    </div>
-  </div>;
 }
 
 /** The xterm.js instance ttyd exposes as window.term inside the (same-origin) terminal iframe. */
@@ -912,6 +865,15 @@ export AWS_SESSION_TOKEN="…"
 
 — or a credentials block (aws_access_key_id = …), or JSON from aws sts assume-role`;
 
+/** "expired about 2h ago" for a credential set, or a plain "have expired". */
+function expiredText(credset?: Credset) {
+  if (!credset?.expiresAt || new Date(credset.expiresAt).getTime() > Date.now()) return "have expired";
+  return `expired ${credset.expiresEstimated ? "about " : ""}${span(credset.expiresAt)} ago`;
+}
+
+function snoozeUntil(minutes: number) { return Date.now() + minutes * 60000; }
+function isSnoozed(until: number | undefined) { return Boolean(until && until > Date.now()); }
+
 /** "3h 12m" between now and an ISO time (either direction). */
 function span(iso: string) {
   const minutes = Math.round(Math.abs(Date.now() - new Date(iso).getTime()) / 60000);
@@ -933,6 +895,54 @@ function credsetState(item: Credset): { label: string; tone: "ok" | "warn" | "ba
   if (item.status === "error") return { label: "check failed", tone: "warn", expiry };
   if (!Number.isNaN(left) && left <= 15 * 60000) return { label: left > 0 ? "expiring soon" : "may have expired", tone: "warn", expiry };
   return { label: item.status === "ok" ? "working" : "not checked", tone: item.status === "ok" ? "ok" : "muted", expiry };
+}
+
+type RenewCandidate = { key: string; reason: "expired" | "rejected"; credset?: Credset; connection?: ClusterConnection; contexts: string[] };
+
+/** Credentials that stopped working for something in use: saved sets, a
+ * connection's own keys, or a mounted profile (tunnels report AWS errors too). */
+function renewCandidates(credsets: Credset[], connections: ClusterConnection[], selected: string, liveCredentialId: string): RenewCandidate[] {
+  const found = new Map<string, RenewCandidate>();
+  for (const credset of credsets) {
+    const state = credsetState(credset);
+    const broken = credset.status === "expired" || credset.status === "invalid" || (state.label === "expired") || credset.id === liveCredentialId;
+    if (broken && (credset.usedBy.length || credset.id === liveCredentialId)) {
+      found.set(`cred:${credset.id}`, { key: `cred:${credset.id}`, reason: credset.status === "invalid" ? "rejected" : "expired", credset, contexts: credset.usedBy });
+    }
+  }
+  for (const connection of connections) {
+    const problem = connection.tunnelStatus?.credentials;
+    if (!problem) continue;
+    const reason = problem === "invalid" ? "rejected" : "expired";
+    if (connection.auth === "credentials" && connection.credentialId) {
+      const credset = credsets.find((item) => item.id === connection.credentialId);
+      if (credset && !found.has(`cred:${credset.id}`)) found.set(`cred:${credset.id}`, { key: `cred:${credset.id}`, reason, credset, contexts: credset.usedBy });
+    } else {
+      found.set(`conn:${connection.context}`, { key: `conn:${connection.context}`, reason, connection, contexts: [connection.context] });
+    }
+  }
+  return [...found.values()].sort((a, b) => Number(b.contexts.includes(selected)) - Number(a.contexts.includes(selected)));
+}
+
+/** A small, non-blocking card: paste new keys right here when AWS stops accepting them. */
+function RenewPopup({ candidate, canManage, later, editConnection, renewed }: { candidate: RenewCandidate; canManage: boolean; later: () => void; editConnection: (item: ClusterConnection) => void; renewed: (result: { credential: Credset; refreshed: string[] }) => Promise<void> }) {
+  const [text, setText] = useState("");
+  const { busy, error, run } = useSubmit(async (body: Record<string, unknown>) => renewed(await api<{ credential: Credset; refreshed: string[] }>("/_km/aws/credentials", { method: "POST", body })));
+  const { credset, connection } = candidate;
+  const what = credset ? `“${credset.name}”` : connection?.auth === "profile" ? `the AWS profile “${connection.profile}”` : `the keys of ${connection?.context}`;
+  const when = candidate.reason === "rejected" ? "were rejected by AWS" : expiredText(credset);
+  const affected = candidate.contexts.length ? candidate.contexts.join(", ") : "nothing yet";
+  return <div className="renew-popup" role="alertdialog" aria-label="Renew AWS credentials">
+    <div className="renew-head"><span className="renew-icon">⚿</span><div><strong>{candidate.reason === "rejected" ? "AWS rejected the credentials" : "AWS credentials expired"}</strong><p>{what} {when}. SSM tunnels, cluster data and the terminal for <b>{affected}</b> are paused until they are renewed.</p></div><button className="tiny-btn" onClick={later} aria-label="Remind me later">×</button></div>
+    {credset && canManage ? <form onSubmit={(event) => { event.preventDefault(); run({ id: credset.id, name: credset.name, credentials: text, validForMinutes: Number(window.localStorage.getItem("kubeman-valid-for") ?? "60") || 0 }); }}>
+      <textarea className="mono" rows={4} value={text} onChange={(event) => setText(event.target.value)} placeholder={'Paste new keys (export AWS_ACCESS_KEY_ID=…, a credentials block, or STS JSON)'} spellCheck={false} autoComplete="off" autoFocus />
+      {error && <div className="modal-error">{error}</div>}
+      <div className="renew-actions"><button type="button" className="secondary" onClick={later}>Later</button><button className="primary" disabled={busy || !text.trim()}>{busy ? "Checking with AWS…" : "Renew credentials"}</button></div>
+    </form> : <div className="renew-actions">
+      {connection?.auth === "keys" && canManage ? <><button className="secondary" onClick={later}>Later</button><button className="primary" onClick={() => editConnection(connection)}>Paste new keys…</button></>
+        : <><span className="tile-hint">{connection?.auth === "profile" ? "Refresh that profile on the KubeMan server (for example aws sso login), then Test the connection." : "Ask someone who can manage AWS credentials to renew them."}</span><button className="secondary" onClick={later}>OK</button></>}
+    </div>}
+  </div>;
 }
 
 function credsetLabel(item: Credset) {
