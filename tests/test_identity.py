@@ -27,7 +27,7 @@ def load_service(data_dir):
     return module
 
 
-class IdentityServiceTest(unittest.TestCase):
+class ServiceCase(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.dir = tempfile.TemporaryDirectory()
@@ -72,6 +72,9 @@ class IdentityServiceTest(unittest.TestCase):
         }, csrf=False)
         self.assertEqual(status, 200)
 
+
+
+class IdentityServiceTest(ServiceCase):
     def test_full_flow(self):
         self.assertFalse(self.request("GET", "/status")[1]["initialized"])
         self.initialize()
@@ -162,3 +165,93 @@ class IdentityServiceTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AuditTest(ServiceCase):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        status, _ = cls.request(cls, "POST", "/initialize", {
+            "startupCode": cls.svc.startup_code(), "adminEmail": "admin@example.com", "googleMode": "custom",
+            "googleClientId": "abc.apps.googleusercontent.com", "googleClientSecret": "x" * 20,
+        }, csrf=False)
+        assert status == 200
+        cls.admin = cls.login(cls, "admin@example.com")
+
+    def internal(self, method, path, body=None, headers=None):
+        connection = http.client.HTTPConnection("127.0.0.1", self.port)
+        connection.request(method, path, json.dumps(body) if body is not None else None,
+                           {"Content-Type": "application/json", "X-KubeMan-Internal": "1", **(headers or {})})
+        response = connection.getresponse()
+        raw = response.read()
+        connection.close()
+        return response.status, (json.loads(raw) if raw else {})
+
+    def test_ingest_filter_export(self):
+        events = [
+            {"actor": "ann@example.com", "action": "k8s.restart", "target": "shop/Deployment/api", "cluster": "prod", "detail": {"kind": "Deployment"}},
+            {"actor": "ann@example.com", "action": "k8s.apply", "target": "shop/Deployment/api", "cluster": "prod", "outcome": "failed", "detail": {"error": "conflict"}},
+            {"actor": "bob@example.com", "action": "credentials.renewed", "target": "sso-admin", "detail": {"x": "y" * 70000}},
+        ]
+        self.assertEqual(self.internal("POST", "/internal/audit", {"events": events}), (200, {"stored": 3}))
+        # Through the gateway (forwarded) or without the internal header: not found.
+        self.assertEqual(self.internal("POST", "/internal/audit", {"events": events}, {"X-Forwarded-For": "1.2.3.4"})[0], 404)
+        self.assertEqual(self.request("POST", "/internal/audit", {"events": events})[0], 404)
+        self.assertEqual(self.internal("POST", "/internal/audit", {"events": [{"action": "BAD ACTION"}]})[0], 400)
+
+        def query(qs):
+            return [e["action"] for e in self.request("GET", f"/api/audit?{qs}", token=self.admin)[1]["events"]]
+        self.assertEqual(query("category=kubernetes"), ["k8s.apply", "k8s.restart"])
+        self.assertEqual(query("cluster=prod&outcome=failed"), ["k8s.apply"])
+        self.assertEqual(query("actor=bob@example.com"), ["credentials.renewed"])
+        self.assertEqual(query("q=conflict"), ["k8s.apply"])
+        self.assertIn("system.initialized", query("category=access"))
+        page = self.request("GET", "/api/audit?limit=2", token=self.admin)[1]
+        self.assertEqual(len(page["events"]), 2)
+        self.assertEqual(len(self.request("GET", f"/api/audit?limit=2&before={page['nextBefore']}", token=self.admin)[1]["events"]), 2)
+        stored = self.request("GET", "/api/audit?actor=bob@example.com", token=self.admin)[1]["events"][0]
+        self.assertEqual(stored["detail"]["truncated"], True)
+        self.assertEqual(stored["source"], "cluster")
+
+        connection = http.client.HTTPConnection("127.0.0.1", self.port)
+        connection.request("GET", "/api/audit/export?format=csv&category=kubernetes", headers={"Cookie": f"kubeman_session={self.admin}"})
+        response = connection.getresponse()
+        body = response.read().decode()
+        self.assertEqual(response.status, 200)
+        self.assertIn("attachment", response.getheader("Content-Disposition"))
+        self.assertEqual(body.splitlines()[0].split(",")[:4], ["id", "time_utc", "actor", "action"])
+        self.assertEqual(len(body.strip().splitlines()), 3)
+        stats = self.request("GET", "/api/audit/stats", token=self.admin)[1]
+        self.assertIn("prod", stats["clusters"])
+        self.assertGreaterEqual(stats["count"], 4)
+
+    def test_settings_retention_and_s3_status(self):
+        bad = [{"retentionDays": 3}, {"s3": {"enabled": True, "bucket": ""}}, {"s3": {"bucket": "Bad_Bucket"}},
+               {"s3": {"region": "europe"}}, {"s3": {"intervalMinutes": 1}}]
+        for body in bad:
+            with self.subTest(body=body):
+                self.assertEqual(self.request("PATCH", "/api/settings/audit", body, token=self.admin)[0], 400)
+        status, settings = self.request("PATCH", "/api/settings/audit", {"retentionDays": 30, "s3": {
+            "enabled": True, "bucket": "acme-audit", "prefix": "kubeman", "region": "eu-central-1", "intervalMinutes": 10}}, token=self.admin)
+        self.assertEqual(status, 200)
+        self.assertEqual(settings["s3"]["prefix"], "kubeman/")
+        changed = self.request("GET", "/api/audit?action=settings.audit_changed", token=self.admin)[1]["events"][0]
+        self.assertEqual(changed["detail"]["retentionDays"], {"from": 365, "to": 30})
+
+        old = self.svc.now_ts() - 40 * 86400
+        with self.svc.tx() as conn:
+            self.svc.audit(conn, "x", "k8s.scale", "old-1", at=old)
+            self.svc.audit(conn, "x", "k8s.scale", "old-2", at=old)
+        pending = self.internal("GET", "/internal/audit/pending?limit=5000")[1]
+        self.assertEqual(pending["s3"]["bucket"], "acme-audit")
+        ids = [e["id"] for e in pending["events"] if e["target"] in ("old-1", "old-2")]
+        # Not shipped yet: retention keeps them.
+        with self.svc.tx() as conn:
+            self.assertEqual(self.svc.prune_audit(conn), 0)
+        self.internal("POST", "/internal/audit/shipped", {"lastId": ids[0], "count": 1, "object": "kubeman/x.jsonl"})
+        with self.svc.tx() as conn:
+            self.assertEqual(self.svc.prune_audit(conn), 1)
+        self.internal("POST", "/internal/audit/shipped", {"error": "AccessDenied"})
+        status = self.request("GET", "/api/audit/stats", token=self.admin)[1]["settings"]["s3Status"]
+        self.assertEqual((status["lastShippedId"], status["lastObject"], status["lastError"]), (ids[0], "kubeman/x.jsonl", "AccessDenied"))
+        self.request("PATCH", "/api/settings/audit", {"retentionDays": 365, "s3": {"enabled": False}}, token=self.admin)

@@ -214,6 +214,9 @@ class ClusterViewsTest(unittest.TestCase):
         import threading
         from http.server import ThreadingHTTPServer
         sys.modules["kubeman_k8s"] = self.k8s
+        # Modules another test imported are bound to that test's state.
+        for name in ("kubeman_nodes", "kubeman_edit", "kubeman_awsdeps", "kubeman_audit"):
+            sys.modules.pop(name, None)
         sys.path.insert(0, str(ROOT / "docker"))
         spec = importlib.util.spec_from_file_location("aws_service_k8s", ROOT / "docker" / "aws-discovery-api.py")
         svc = importlib.util.module_from_spec(spec)
@@ -249,6 +252,21 @@ class ClusterViewsTest(unittest.TestCase):
             self.assertEqual(response.status, 200, response.read())
             conn.close()
             self.assertEqual(self.k8s.history("prod")[0]["user"], "ann@example.com")
+            conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=30)
+            conn.request("POST", "/k8s/action", json.dumps({**json.loads(body), "replicas": 500}),
+                         {"X-KubeMan-Request": "1", "X-KubeMan-User": "ann@example.com", "Content-Type": "application/json"})
+            self.assertEqual(conn.getresponse().status, 400)
+            conn.close()
+            audited = svc.audit_log.pending()[-2:]
+            self.assertEqual([(e["actor"], e["action"], e["cluster"], e["outcome"], e["target"]) for e in audited],
+                             [("ann@example.com", "k8s.scale", "prod", "ok", "shop/Deployment/orders-api"),
+                              ("ann@example.com", "k8s.scale", "prod", "failed", "shop/Deployment/orders-api")])
+            self.assertEqual(audited[0]["detail"], {"replicas": 2})
+            self.assertIn("between 0 and 100", audited[1]["detail"]["error"])
+            status, body = get("/k8s/nodes?context=prod")
+            self.assertEqual(status, 200)
+            self.assertIn(b"ip-10-0-4-21", body)
+            self.assertEqual(get("/k8s/node?context=prod&name=ip-10-0-5-88")[0], 200)
         finally:
             server.shutdown()
             server.server_close()

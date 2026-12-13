@@ -5,7 +5,9 @@ import { type CSSProperties, type DragEvent as ReactDragEvent, type FormEvent, t
 import { ADMIN_PERMISSIONS, type User, api, can } from "./api";
 import { ago, useClusterData } from "./clusterData";
 import { DetailPanel, FlowView, InsightsStrip, KIND_SHORT, type ObjectRef, type OverviewInsight, WorkloadsTable, terminalCommands } from "./ClusterViews";
-import { AuditPanel, InviteModal, RolesPanel, UsersPanel, useAccess } from "./AccessAdmin";
+import { InviteModal, RolesPanel, UsersPanel, useAccess } from "./AccessAdmin";
+import { NodePanel, NodesView } from "./NodesView";
+import { AuditPanel, AuditSettings, useAuditStats } from "./AuditAdmin";
 
 type ModalType = "credential" | "connection" | "credset" | "kubeconfig" | "access";
 /** A saved set of AWS keys (docker/kubeman_connections.py: save_credset). Never contains the keys. */
@@ -14,7 +16,7 @@ type Credset = {
   accountId: string; identityArn: string; updatedAt: string; checkedAt: string;
   status: "ok" | "expired" | "invalid" | "error" | "unknown"; message: string; usedBy: string[];
 };
-type PaneId = "resources" | "terminal" | "flow" | "events";
+type PaneId = "resources" | "terminal" | "flow" | "nodes" | "events";
 type AwsCredentialInput = { profile: string; region: string; roleArn: string; credentials: string; credentialId: string };
 type TunnelMode = "none" | "ssm" | "ssh";
 type TunnelStatus = { state: "starting" | "connecting" | "up" | "down" | "error" | "stopped" | "unknown"; message?: string; since?: string; restarts?: number; credentials?: string };
@@ -68,6 +70,7 @@ const tileCatalog: { id: PaneId; name: string; description: string; icon: string
   { id: "resources", name: "Kubernetes resources", description: "Workloads, services, and health", icon: "K8", permission: "resources:view" },
   { id: "terminal", name: "Live terminal", description: "Bash, kubectl, Helm, and AWS", icon: ">_", permission: "terminal:use" },
   { id: "flow", name: "Resource flow", description: "Topology and live traffic paths", icon: "⌘", permission: "resources:view" },
+  { id: "nodes", name: "Nodes", description: "Capacity, live usage and health per node", icon: "▦", permission: "resources:view" },
   { id: "events", name: "Events & history", description: "Warnings, changes, and audit trail", icon: "◷", permission: "events:view" },
 ];
 
@@ -79,11 +82,11 @@ const credentials = [
 
 const exampleCluster = "production-us-east-1";
 
-const MOBILE_TILE_LABELS: Record<PaneId, string> = { resources: "Resources", terminal: "Terminal", flow: "Flow", events: "Events" };
+const MOBILE_TILE_LABELS: Record<PaneId, string> = { resources: "Resources", terminal: "Terminal", flow: "Flow", nodes: "Nodes", events: "Events" };
 
 export default function ConsoleApp({ user }: { user: User }) {
   const [section, setSection] = useState<"workspace" | "admin">("workspace");
-  const [chosenTiles, setVisibleTiles] = useState<PaneId[]>(["resources", "terminal", "flow", "events"]);
+  const [chosenTiles, setVisibleTiles] = useState<PaneId[]>(["resources", "terminal", "flow", "nodes", "events"]);
   // Tiles the signed-in user has no permission for are never shown or loaded.
   const visibleTiles = useMemo(() => chosenTiles.filter((id) => can(user, tileCatalog.find((tile) => tile.id === id)?.permission ?? "")), [chosenTiles, user]);
   const [splitDirection, setSplitDirection] = useState<"vertical" | "horizontal">("vertical");
@@ -109,6 +112,7 @@ export default function ConsoleApp({ user }: { user: User }) {
   // The object open in the detail panel, and the terminal's command palette.
   const [detailTarget, setDetailTarget] = useState<ObjectRef | null>(null);
   const [terminalTool, setTerminalTool] = useState("bash");
+  const [nodeTarget, setNodeTarget] = useState<string | null>(null);
   // Re-render twice a minute so "updated 40s ago" / "expires in 12m" stay current.
   const [, setClock] = useState(0);
   useEffect(() => {
@@ -600,6 +604,12 @@ export default function ConsoleApp({ user }: { user: User }) {
               : <FlowView context={liveContext} namespace={namespace} namespaces={overview.data?.namespaces ?? []} chooseNamespace={chooseNamespace} revision={dataRevision} open={setDetailTarget} />}
           </Pane>}
 
+          {visibleTiles.includes("nodes") &&
+          <Pane {...movementProps("nodes")} id="nodes" title="Nodes" subtitle={liveContext ? `${liveContext} · capacity and live usage` : selectedCluster} collapsed={collapsed.has("nodes")} toggle={togglePane} remove={removeTile} actions={<button className="tiny-btn" title="Refresh" aria-label="Refresh" onClick={() => setDataRevision((revision) => revision + 1)}>↻</button>}>
+            {!liveContext ? noKubeconfig : overview.error && !overview.data && String(overview.details.code ?? "") ? <LiveState data={overview} what="cluster" retry={() => setDataRevision((revision) => revision + 1)} fix={liveFix}>{null}</LiveState>
+              : <NodesView context={liveContext} revision={dataRevision} open={setNodeTarget} />}
+          </Pane>}
+
           {visibleTiles.includes("events") &&
           <Pane {...movementProps("events")} id="events" title="Events" subtitle={clusterEvents.data ? `${clusterEvents.data.total} events · ${clusterEvents.data.warnings} warnings${eventsPaused ? " · paused" : ""}` : liveContext ? `${liveContext} · ${namespace || "all namespaces"}` : selectedCluster} collapsed={collapsed.has("events")} toggle={togglePane} remove={removeTile} actions={<>{liveContext && <NamespaceSelect value={namespace} options={overview.data?.namespaces ?? []} onChange={chooseNamespace} />}<button className={`tiny-btn ${eventsPaused ? "active" : ""}`} title={eventsPaused ? "Resume live updates" : "Pause live updates"} aria-label={eventsPaused ? "Resume live updates" : "Pause live updates"} onClick={() => setEventsPaused((paused) => !paused)}>{eventsPaused ? "▶" : "Ⅱ"}</button><button className="tiny-btn" title="Download as JSON" aria-label="Download events as JSON" disabled={!clusterEvents.data} onClick={downloadEvents}>⇩</button></>}>
             {!liveContext ? noKubeconfig : <>
@@ -610,7 +620,7 @@ export default function ConsoleApp({ user }: { user: User }) {
             </>}
           </Pane>}
 
-          {visibleTiles.length === 0 && <div className="empty-workspace"><span>＋</span><h2>Your workspace is empty</h2><p>Add a Kubernetes, terminal, flow, or events tile to begin.</p><button className="primary" onClick={() => setTileMenuOpen(true)}>Add your first tile</button></div>}
+          {visibleTiles.length === 0 && <div className="empty-workspace"><span>＋</span><h2>Your workspace is empty</h2><p>Add a Kubernetes, terminal, flow, nodes or events tile to begin.</p><button className="primary" onClick={() => setTileMenuOpen(true)}>Add your first tile</button></div>}
 
           {(layout > 2 || (layout === 2 && splitDirection === "vertical")) && <button className="resize-handle resize-x" aria-label="Resize columns" onPointerDown={(event) => startResize("x", event)}><span /></button>}
           {(layout === 4 || layout === 3 || (layout === 2 && splitDirection === "horizontal")) && <button className={`resize-handle resize-y ${layout === 3 ? "right-only" : ""}`} aria-label="Resize rows" onPointerDown={(event) => startResize("y", event)}><span /></button>}
@@ -621,7 +631,8 @@ export default function ConsoleApp({ user }: { user: User }) {
         })}</nav>}
       </main>
 
-      {renewTarget && !modal && !detailTarget && <RenewPopup key={renewTarget.key} candidate={renewTarget} canManage={can(user, "credentials:manage")} later={() => setSnoozed((current) => ({ ...current, [renewTarget.key]: snoozeUntil(20) }))} editConnection={(item) => openConnection({ existing: item })} renewed={credsetDone} />}
+      {renewTarget && !modal && !detailTarget && !nodeTarget && <RenewPopup key={renewTarget.key} candidate={renewTarget} canManage={can(user, "credentials:manage")} later={() => setSnoozed((current) => ({ ...current, [renewTarget.key]: snoozeUntil(20) }))} editConnection={(item) => openConnection({ existing: item })} renewed={credsetDone} />}
+      {nodeTarget && liveContext && !detailTarget && <NodePanel key={nodeTarget} context={liveContext} name={nodeTarget} canManage={can(user, "resources:manage")} close={() => setNodeTarget(null)} openObject={(ref) => setDetailTarget(ref)} notify={(message) => { notify(message); setDataRevision((revision) => revision + 1); }} />}
       {detailTarget && liveContext && <DetailPanel key={`${detailTarget.kind}/${detailTarget.namespace}/${detailTarget.name}`} context={liveContext} target={detailTarget} canManage={can(user, "resources:manage")} canTerminal={can(user, "terminal:use")} close={() => setDetailTarget(null)} open={setDetailTarget} runInTerminal={runInTerminal} notify={(message) => { notify(message); setDataRevision((revision) => revision + 1); }} />}
       {modalElement}
       {toast && <div className="toast">✓&nbsp;&nbsp;{toast}</div>}
@@ -843,20 +854,19 @@ function AdminView({ user, clusters, connections, onKubeconfig, onAccess, credse
   // Connections hold AWS / SSH keys, so they need both (the gateway checks the same).
   const canConnections = canCredentials && can(user, "clusters:manage");
   const admins = access.members.filter((member) => member.roleId === "admin" && member.status === "active").length;
-  return <main className="admin-page admin-standalone"><div className="admin-titlebar"><div><span className="admin-kicker">Organization controls</span><h1>Workspace administration</h1><p>Identity, credentials, retention, and storage—separate from day-to-day cluster operations.</p></div>{can(user, "users:manage") && <button className="primary" onClick={() => setInviteOpen(true)}>+ Invite member</button>}</div><div className="stat-grid admin-stats"><div className="stat-card"><span>Active members</span><strong>{can(user, "users:view") ? access.members.filter((member) => member.status === "active").length : "—"}</strong><small>{can(user, "users:view") ? `${admins} administrator${admins === 1 ? "" : "s"} · ${access.members.filter((member) => member.status === "invited").length} invited` : "Not permitted to view"}</small></div><div className="stat-card"><span>Discovered EKS clusters</span><strong>{clusters.length}</strong><small>{clusters.length ? `${new Set(clusters.map((item) => item.accountId)).size} AWS account${new Set(clusters.map((item) => item.accountId)).size === 1 ? "" : "s"}` : "Connect AWS to discover"}</small></div><div className="stat-card"><span>Encrypted storage</span><strong>2.4 GB</strong><small>Healthy</small></div><div className="stat-card"><span>Audit retention</span><strong>90 days</strong><small>1,284 events</small></div></div><div className="admin-sections">
+  const [auditRevision, setAuditRevision] = useState(0);
+  const auditStats = useAuditStats(can(user, "audit:view"), auditRevision);
+  return <main className="admin-page admin-standalone"><div className="admin-titlebar"><div><span className="admin-kicker">Organization controls</span><h1>Workspace administration</h1><p>Identity, credentials, retention, and storage—separate from day-to-day cluster operations.</p></div>{can(user, "users:manage") && <button className="primary" onClick={() => setInviteOpen(true)}>+ Invite member</button>}</div><div className="stat-grid admin-stats"><div className="stat-card"><span>Active members</span><strong>{can(user, "users:view") ? access.members.filter((member) => member.status === "active").length : "—"}</strong><small>{can(user, "users:view") ? `${admins} administrator${admins === 1 ? "" : "s"} · ${access.members.filter((member) => member.status === "invited").length} invited` : "Not permitted to view"}</small></div><div className="stat-card"><span>Discovered EKS clusters</span><strong>{clusters.length}</strong><small>{clusters.length ? `${new Set(clusters.map((item) => item.accountId)).size} AWS account${new Set(clusters.map((item) => item.accountId)).size === 1 ? "" : "s"}` : "Connect AWS to discover"}</small></div><div className="stat-card"><span>Cluster connections</span><strong>{connections.length}</strong><small>{connections.length ? `${connections.filter((item) => item.tunnel.mode !== "none").length} through a tunnel` : "None yet"}</small></div><div className="stat-card"><span>Audit log</span><strong>{auditStats.data ? auditStats.data.count.toLocaleString() : "—"}</strong><small>{auditStats.data ? `${auditStats.data.settings.retentionDays ? `kept ${auditStats.data.settings.retentionDays} days` : "kept forever"}${auditStats.data.settings.s3.enabled ? ` · S3 ${auditStats.data.settings.s3Status.lastError ? "failing" : "on"}` : ""}` : can(user, "audit:view") ? "Loading…" : "Not permitted to view"}</small></div></div><div className="admin-sections">
     {can(user, "users:view") && <UsersPanel user={user} access={access} notify={notify} invite={() => setInviteOpen(true)} />}
     {can(user, "users:view") && <RolesPanel user={user} access={access} notify={notify} />}
-    {can(user, "audit:view") && <AuditPanel />}
+    {can(user, "audit:view") && <details className="admin-card admin-fold" open><summary><div><strong>Audit log</strong><span>Every sign-in and change made through KubeMan: who, what, where, the outcome, and YAML diffs</span></div><b>{auditStats.data ? `${auditStats.data.count.toLocaleString()} events` : ""}</b></summary><div className="admin-card-body"><AuditPanel stats={auditStats.data} /></div></details>}
+    {can(user, "audit:view") && <details className="admin-card admin-fold"><summary><div><strong>Audit retention & S3 archive</strong><span>How long events stay in KubeMan, and copying them to your own S3 bucket</span></div><b className={auditStats.data?.settings.s3Status.lastError && auditStats.data.settings.s3.enabled ? "bad" : ""}>{auditStats.data ? (auditStats.data.settings.s3.enabled ? (auditStats.data.settings.s3Status.lastError ? "S3 upload failing" : `S3 · ${auditStats.data.settings.s3.bucket}`) : "Local only") : ""}</b></summary><div className="admin-card-body"><AuditSettings user={user} stats={auditStats.data} credentials={credsets} reload={() => setAuditRevision((value) => value + 1)} notify={notify} /></div></details>}
     <details className="admin-card admin-fold" open><summary><div><strong>EKS discovery</strong><span>Find EKS clusters and their network with saved credentials, a mounted profile or temporary keys</span></div><b>{clusters.length ? `${clusters.length} clusters` : "Not connected"}</b></summary><div className="admin-card-body"><div className="vault-notice"><span>◆</span><div><strong>Discover without storing raw secret values</strong><p>Access keys are used only for the discovery request. Cluster details and the assigned role are saved persistently.</p></div>{canCredentials && <button className="primary" onClick={onCredential}>{clusters.length ? "Refresh discovery" : "+ Connect & discover"}</button>}</div>{clusters.length ? <div className="discovered-clusters">{clusters.map((item) => { const linked = connections.find((connection) => connection.clusterName === item.name && connection.region === item.region); return <div className="discovered-cluster with-action" key={`${item.region}:${item.name}`}><div className="credential-icon">EKS</div><div><strong>{item.name}</strong><span>{item.region} · Kubernetes {item.version} · {item.vpc.VpcId} · {item.endpointPublicAccess ? "public" : "private"} endpoint</span><small title={item.assignedRoleArn}>Role: {item.assignedRoleName}</small></div><em className="healthy">{item.status}</em>{linked ? <span className="linked-context" title="Kubeconfig context">⎈ {linked.context}</span> : canConnections ? <button className="secondary" onClick={() => onConnection({ clusterName: item.name, region: item.region })}>Get kubeconfig</button> : <span />}</div>; })}</div> : <div className="credential-grid">{credentials.slice(0, 1).map(([name,type,account,status,rotated]) => <div className="credential-card muted-card" key={name}><div className="credential-icon">AWS</div><div><strong>Example: {name}</strong><span>{type} · account {account}</span><small>Connect credentials to replace this example</small></div><em className="healthy">{status}</em><button className="tiny-btn">•••</button></div>)}</div>}</div></details>
     <CredentialsPanel credsets={credsets} canManage={canCredentials} onAdd={() => onCredset(null)} onUpdate={onCredset} onCheck={onCheckCredset} onDelete={onDeleteCredset} />
     <ConnectionsPanel connections={connections} results={testResults} canManage={canConnections} onKubeconfig={onKubeconfig} onAccess={onAccess} onAdd={() => onConnection({})} onEdit={(item) => onConnection({ existing: item })} onRemove={onRemove} onTest={onTest} />
-    <details className="admin-card admin-fold"><summary><div><strong>Storage & persistence</strong><span>Application state, terminal homes, kubeconfigs, backups, and retention</span></div><b>All systems healthy</b></summary><div className="admin-card-body"><div className="storage-grid"><StorageRow name="Workspace database" detail="Users, roles, saved views, and audit metadata" value="48 MB" status="Encrypted"/><StorageRow name="Terminal home volumes" detail="Shell profiles, history, and user workspace files" value="1.8 GB" status="Persistent"/><StorageRow name="Kubeconfig references" detail="Read-only mounts and encrypted connection metadata" value="8 files" status="Protected"/><StorageRow name="Audit archive" detail="Immutable activity records · 90-day retention" value="612 MB" status="Backed up"/></div><div className="storage-foot"><span>Last backup completed today at 03:20 · next scheduled in 15 hours</span><button className="secondary" onClick={() => notify("Storage integrity check queued")}>Run integrity check</button></div></div></details>
   </div>{inviteOpen && <InviteModal access={access} close={() => setInviteOpen(false)} done={(message) => { setInviteOpen(false); notify(message); }} />}</main>;
 }
 
-function StorageRow({ name, detail, value, status }: { name: string; detail: string; value: string; status: string }) {
-  return <div className="storage-row"><span className="storage-icon">▤</span><div><strong>{name}</strong><span>{detail}</span></div><b>{value}</b><em>{status}</em><button className="tiny-btn">•••</button></div>;
-}
 
 const CREDENTIALS_PLACEHOLDER = `Paste any of:
 export AWS_ACCESS_KEY_ID="ASIA…"

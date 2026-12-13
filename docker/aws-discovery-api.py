@@ -8,8 +8,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
+import kubeman_audit as audit_log
+import kubeman_awsdeps as awsdeps
 import kubeman_connections as connections
+import kubeman_edit as edit
 import kubeman_k8s as k8s
+import kubeman_nodes as nodes
 
 STORE = Path.home() / ".kubeman" / "aws-clusters.json"
 TUNNELS = connections.TunnelManager()
@@ -209,6 +213,11 @@ class Handler(BaseHTTPRequestHandler):
                 "/k8s/logs": lambda: k8s.logs(context, namespace, query.get("pod", ""), query.get("container", ""),
                                               query.get("previous") == "1", query.get("tail", 300)),
                 "/k8s/manifest": lambda: k8s.manifest(context, namespace, query.get("kind", ""), query.get("name", "")),
+                "/k8s/nodes": lambda: nodes.nodes(context),
+                "/k8s/node": lambda: nodes.node_detail(context, query.get("name", "")),
+                "/k8s/dependencies": lambda: awsdeps.verify(context, namespace, query.get("system", "hide") != "show"),
+                "/k8s/editable": lambda: edit.editable(context, namespace, query.get("kind", ""), query.get("name", "")),
+                "/k8s/version": lambda: edit.version(context, namespace, query.get("kind", ""), query.get("name", ""), query.get("id", "")),
             }
             view = views.get(url.path)
             if not view:
@@ -227,6 +236,7 @@ class Handler(BaseHTTPRequestHandler):
         self.respond(404, {"error": "Not found"})
 
     def do_POST(self):
+        user = self.headers.get("X-KubeMan-User", "")
         routes = {
             "/discover": discover,
             # Kubeconfig + tunnel per cluster (see kubeman_connections.py).
@@ -235,16 +245,26 @@ class Handler(BaseHTTPRequestHandler):
             "/connections/test": lambda payload: connections.test_connection(str(payload.get("context", "")), TUNNELS),
             "/connections/instances": connections.list_instances,
             "/connections/refresh": lambda payload: connections.refresh(str(payload.get("context", "")), TUNNELS),
-            "/k8s/action": lambda payload: k8s.act(
-                str(payload.get("context", "")), str(payload.get("namespace", "")), str(payload.get("kind", "")),
-                str(payload.get("name", "")), str(payload.get("action", "")), user=self.headers.get("X-KubeMan-User", ""),
-                replicas=payload.get("replicas"), revision=payload.get("revision")),
             "/connections/grant": lambda payload: connections.grant_access(
                 str(payload.get("context", "")), str(payload.get("policy", "view")), str(payload.get("credentialId", ""))),
             # Saved AWS credential sets.
             "/credentials": lambda payload: connections.save_credset(payload, TUNNELS),
             "/credentials/check": lambda payload: connections.check_credset(str(payload.get("id", ""))),
             "/credentials/delete": lambda payload: connections.delete_credset(str(payload.get("id", ""))),
+            # Changes in the cluster (resources:manage at the gateway).
+            "/k8s/action": lambda payload: k8s.act(
+                str(payload.get("context", "")), str(payload.get("namespace", "")), str(payload.get("kind", "")),
+                str(payload.get("name", "")), str(payload.get("action", "")), user=user,
+                replicas=payload.get("replicas"), revision=payload.get("revision")),
+            "/k8s/node-action": lambda payload: nodes.node_action(
+                str(payload.get("context", "")), str(payload.get("name", "")), str(payload.get("action", "")), user=user),
+            "/k8s/review": lambda payload: edit.review(*_object(payload), payload.get("yaml")),
+            "/k8s/apply": lambda payload: edit.apply(*_object(payload), payload.get("yaml"), user=user),
+            "/k8s/restore": lambda payload: edit.restore(*_object(payload), str(payload.get("version", "")),
+                                                         "after" if payload.get("side") == "after" else "before", user=user),
+            # Audit archive (settings:manage at the gateway).
+            "/audit/s3-test": audit_log.test_s3,
+            "/audit/ship-now": lambda payload: audit_log.ship_once(force=True),
         }
         handler = routes.get(self.path)
         if not handler:
@@ -253,20 +273,78 @@ class Handler(BaseHTTPRequestHandler):
         # the session cookie is SameSite=Lax, which sibling subdomains pass).
         if self.headers.get("X-KubeMan-Request") != "1":
             return self.respond(403, {"error": "Missing request header"})
+        payload = None
         try:
             length = int(self.headers.get("Content-Length", "0"))
-            if length <= 0 or length > 65536:
+            limit = 1048576 if self.path in ("/k8s/review", "/k8s/apply") else 65536
+            if length <= 0 or length > limit:
                 raise ValueError("Invalid request size")
             payload = json.loads(self.rfile.read(length))
             if not isinstance(payload, dict):
                 raise ValueError("Invalid request body")
-            self.respond(200, handler(payload))
+            result = handler(payload)
+            _audit(self.path, payload, result, None, user)
+            self.respond(200, result)
         except subprocess.TimeoutExpired:
+            _audit(self.path, payload, None, "AWS did not respond in time", user)
             self.respond(400, {"error": "AWS did not respond in time"})
         except (ValueError, KeyError, RuntimeError) as error:
+            _audit(self.path, payload, None, str(error), user)
             self.respond(400, {"error": str(error), **getattr(error, "details", {})})
         except Exception:
+            _audit(self.path, payload, None, "unexpected failure", user)
             self.respond(500, {"error": "The request failed unexpectedly"})
+
+
+def _object(payload):
+    return (str(payload.get("context", "")), str(payload.get("namespace", "")), str(payload.get("kind", "")), str(payload.get("name", "")))
+
+
+def _audit(path, payload, result, error, user):
+    """One audit event per change (reads, tests and dry runs are not logged)."""
+    if not isinstance(payload, dict):
+        return
+    p = payload
+    target_object = f"{p.get('namespace', '')}/{p.get('kind', '')}/{p.get('name', '')}"
+    event = None
+    if path == "/k8s/action":
+        detail = {key: p[key] for key in ("replicas", "revision") if p.get(key) not in (None, "")}
+        event = (f"k8s.{p.get('action', 'action')}", target_object, str(p.get("context", "")), detail)
+    elif path == "/k8s/node-action":
+        event = (f"k8s.node.{p.get('action', 'action')}", f"Node/{p.get('name', '')}", str(p.get("context", "")), {})
+    elif path in ("/k8s/apply", "/k8s/restore"):
+        detail = {"version": (result or {}).get("version"), "added": (result or {}).get("added"), "removed": (result or {}).get("removed"),
+                  "diff": ((result or {}).get("diff") or "")[:20000]}
+        if path == "/k8s/restore":
+            detail["restoredFrom"] = p.get("version")
+        event = ("k8s.apply" if path == "/k8s/apply" else "k8s.restore", target_object, str(p.get("context", "")), detail)
+    elif path == "/connections":
+        tunnel = p.get("tunnel") or {}
+        event = ("connection.saved", str(p.get("context") or p.get("clusterName", "")), str(p.get("context") or p.get("clusterName", "")),
+                 {"clusterName": p.get("clusterName"), "region": p.get("region"), "tunnel": tunnel.get("mode", "none"),
+                  "auth": "credentials" if p.get("credentialId") else "profile" if p.get("profile") else "keys" if p.get("credentials") else "",
+                  "roleArn": p.get("roleArn") or None})
+    elif path == "/connections/delete":
+        event = ("connection.removed", str(p.get("context", "")), str(p.get("context", "")), {})
+    elif path == "/connections/refresh":
+        event = ("connection.refreshed", str(p.get("context", "")), str(p.get("context", "")), {"changed": (result or {}).get("changed")})
+    elif path == "/connections/grant":
+        event = ("access.granted", str(p.get("context", "")), str(p.get("context", "")),
+                 {"policy": (result or {}).get("policy") or p.get("policy"), "principal": (result or {}).get("principalArn")})
+    elif path == "/credentials":
+        refreshed = (result or {}).get("refreshed")
+        event = ("credentials.renewed" if p.get("id") else "credentials.saved", str(p.get("name") or p.get("id", "")), "",
+                 {"identity": ((result or {}).get("credential") or {}).get("identityArn"), "restartedTunnels": refreshed})
+    elif path == "/credentials/delete":
+        event = ("credentials.removed", str(p.get("id", "")), "", {})
+    elif path == "/discover":
+        event = ("aws.discovery", str(p.get("region") or "all regions"), "", {"clusters": len((result or {}).get("clusters") or []) if isinstance(result, dict) else None})
+    if event:
+        action, target, cluster, detail = event
+        if error:
+            detail = {**detail, "error": error[:500]}
+        audit_log.record(user, action, target, {k: v for k, v in detail.items() if v not in (None, "", [])} or None,
+                         "failed" if error else "ok", cluster)
 
 
 def start_tunnels():
@@ -282,4 +360,5 @@ def start_tunnels():
 
 if __name__ == "__main__":
     start_tunnels()
+    audit_log.start()
     ThreadingHTTPServer(("0.0.0.0", 7682), Handler).serve_forever()

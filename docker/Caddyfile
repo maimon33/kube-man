@@ -29,6 +29,11 @@
 		reverse_proxy kubeman-bootstrap:7683
 	}
 
+	# Service-to-service endpoints (audit ingest) are never public.
+	handle /internal/* {
+		respond "Not found" 404
+	}
+
 	# Terminal (ttyd serves under this base path, websocket included).
 	handle /_km/shell/* {
 		forward_auth kubeman-bootstrap:7683 {
@@ -38,9 +43,13 @@
 	}
 
 	# AWS discovery. Reading discovered clusters and running discovery differ.
+	# Changes are audited with the signed-in user, which only the auth check
+	# may set: any X-KubeMan-User sent by the browser is dropped first.
 	handle /_km/aws/discover {
+		request_header -X-KubeMan-User
 		forward_auth kubeman-bootstrap:7683 {
 			uri /auth/check?permission=credentials:manage
+			copy_headers X-KubeMan-User
 		}
 		uri strip_prefix /_km/aws
 		reverse_proxy kubeman-aws:7682
@@ -64,6 +73,7 @@
 		@other expression `!(({method} == "GET" && ({path} == "/_km/aws/connections" || {path} == "/_km/aws/connections/kubeconfig" || {path} == "/_km/aws/connections/access")) || ({method} == "POST" && ({path} == "/_km/aws/connections" || {path} == "/_km/aws/connections/test" || {path} == "/_km/aws/connections/delete" || {path} == "/_km/aws/connections/instances" || {path} == "/_km/aws/connections/refresh" || {path} == "/_km/aws/connections/grant")))`
 		route {
 			respond @other "Not found" 404
+			request_header -X-KubeMan-User
 			forward_auth @read kubeman-bootstrap:7683 {
 				uri /auth/check?permission=clusters:view
 			}
@@ -75,6 +85,7 @@
 			}
 			forward_auth @write kubeman-bootstrap:7683 {
 				uri /auth/check?permission=credentials:manage
+				copy_headers X-KubeMan-User
 			}
 			uri strip_prefix /_km/aws
 			reverse_proxy kubeman-aws:7682
@@ -89,11 +100,13 @@
 		@credOther expression `!(({method} == "GET" && {path} == "/_km/aws/credentials") || ({method} == "POST" && ({path} == "/_km/aws/credentials" || {path} == "/_km/aws/credentials/check" || {path} == "/_km/aws/credentials/delete")))`
 		route {
 			respond @credOther "Not found" 404
+			request_header -X-KubeMan-User
 			forward_auth @credRead kubeman-bootstrap:7683 {
 				uri /auth/check?permission=clusters:view
 			}
 			forward_auth @credWrite kubeman-bootstrap:7683 {
 				uri /auth/check?permission=credentials:manage
+				copy_headers X-KubeMan-User
 			}
 			uri strip_prefix /_km/aws
 			reverse_proxy kubeman-aws:7682
@@ -105,13 +118,12 @@
 	# resources:view (events: events:view); actions need resources:manage.
 	# Path matchers (not named ones) so they sort ahead of /_km/* below.
 	handle /_km/k8s/* {
-		@k8sView expression `{method} == "GET" && {path} in ["/_km/k8s/overview", "/_km/k8s/flow", "/_km/k8s/detail", "/_km/k8s/logs", "/_km/k8s/manifest"]`
+		@k8sView expression `{method} == "GET" && {path} in ["/_km/k8s/overview", "/_km/k8s/flow", "/_km/k8s/detail", "/_km/k8s/logs", "/_km/k8s/manifest", "/_km/k8s/nodes", "/_km/k8s/node", "/_km/k8s/dependencies", "/_km/k8s/editable", "/_km/k8s/version"]`
 		@k8sEvents expression `{method} == "GET" && {path} == "/_km/k8s/events"`
-		@k8sAct expression `{method} == "POST" && {path} == "/_km/k8s/action"`
-		@k8sOther expression `!(({method} == "GET" && {path} in ["/_km/k8s/overview", "/_km/k8s/flow", "/_km/k8s/detail", "/_km/k8s/logs", "/_km/k8s/manifest", "/_km/k8s/events"]) || ({method} == "POST" && {path} == "/_km/k8s/action"))`
+		@k8sAct expression `{method} == "POST" && {path} in ["/_km/k8s/action", "/_km/k8s/node-action", "/_km/k8s/review", "/_km/k8s/apply", "/_km/k8s/restore"]`
+		@k8sOther expression `!(({method} == "GET" && {path} in ["/_km/k8s/overview", "/_km/k8s/flow", "/_km/k8s/detail", "/_km/k8s/logs", "/_km/k8s/manifest", "/_km/k8s/nodes", "/_km/k8s/node", "/_km/k8s/dependencies", "/_km/k8s/editable", "/_km/k8s/version", "/_km/k8s/events"]) || ({method} == "POST" && {path} in ["/_km/k8s/action", "/_km/k8s/node-action", "/_km/k8s/review", "/_km/k8s/apply", "/_km/k8s/restore"]))`
 		route {
 			respond @k8sOther "Not found" 404
-			# Never trust a user header sent by the browser; actions get it from auth.
 			request_header -X-KubeMan-User
 			forward_auth @k8sView kubeman-bootstrap:7683 {
 				uri /auth/check?permission=resources:view
@@ -124,6 +136,21 @@
 				copy_headers X-KubeMan-User
 			}
 			uri strip_prefix /_km
+			reverse_proxy kubeman-aws:7682
+		}
+	}
+
+	# Audit archive: test the S3 settings, ship now (settings:manage).
+	handle /_km/aws/audit/* {
+		@auditOther expression `!({method} == "POST" && {path} in ["/_km/aws/audit/s3-test", "/_km/aws/audit/ship-now"])`
+		route {
+			respond @auditOther "Not found" 404
+			request_header -X-KubeMan-User
+			forward_auth kubeman-bootstrap:7683 {
+				uri /auth/check?permission=settings:manage
+				copy_headers X-KubeMan-User
+			}
+			uri strip_prefix /_km/aws
 			reverse_proxy kubeman-aws:7682
 		}
 	}

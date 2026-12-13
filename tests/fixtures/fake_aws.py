@@ -7,6 +7,7 @@ Every call is appended to $FAKE_AWS_LOG as JSON.
 """
 import configparser
 import json
+from pathlib import Path
 import os
 import socket
 import sys
@@ -195,6 +196,47 @@ def main():
             fail("unexpected document")
         target_host = os.environ.get("FAKE_SSM_FORWARD_TO", parameters["host"][0])
         forward(int(parameters["localPortNumber"][0]), target_host, int(parameters["portNumber"][0]))
+    elif command == "rds describe-db-clusters":
+        if option(args, "--db-cluster-identifier") != "payments-db":
+            fail("An error occurred (DBClusterNotFoundFault) when calling the DescribeDBClusters operation: DBCluster not found")
+        print(json.dumps({"DBClusters": [{"Status": "available", "Engine": "aurora-postgresql", "EngineVersion": "15.4", "MultiAZ": True,
+                                          "StorageEncrypted": True, "DBSubnetGroup": "db-subnets", "BackupRetentionPeriod": 7,
+                                          "DBClusterMembers": [{"IsClusterWriter": True}, {"IsClusterWriter": False}]}]}))
+    elif command == "rds describe-db-subnet-groups":
+        print(json.dumps({"DBSubnetGroups": [{"VpcId": "vpc-cluster"}]}))
+    elif command == "rds describe-db-instances":
+        if option(args, "--db-instance-identifier") != "legacy":
+            fail("An error occurred (DBInstanceNotFound) when calling the DescribeDBInstances operation: DBInstance not found")
+        print(json.dumps({"DBInstances": [{"DBInstanceStatus": "stopped", "Engine": "mysql", "EngineVersion": "8.0.35", "DBInstanceClass": "db.t3.medium",
+                                           "AllocatedStorage": 100, "StorageType": "gp3", "PubliclyAccessible": True, "DBSubnetGroup": {"VpcId": "vpc-legacy"}}]}))
+    elif command == "sqs get-queue-url":
+        print(json.dumps({"QueueUrl": f"https://sqs.{region}.amazonaws.com/123456789012/{option(args, '--queue-name')}"}))
+    elif command == "sqs get-queue-attributes":
+        print(json.dumps({"Attributes": {"ApproximateNumberOfMessages": "1520", "ApproximateNumberOfMessagesNotVisible": "12",
+                                         "ApproximateNumberOfMessagesDelayed": "0", "MessageRetentionPeriod": "345600", "VisibilityTimeout": "30",
+                                         "SqsManagedSseEnabled": "true",
+                                         "RedrivePolicy": "{\"deadLetterTargetArn\":\"arn:aws:sqs:eu-central-1:123456789012:payment-events-dlq\",\"maxReceiveCount\":5}"}}))
+    elif command == "elasticache describe-replication-groups":
+        print(json.dumps({"ReplicationGroups": [{"Status": "available", "CacheNodeType": "cache.r7g.large", "MemberClusters": ["sessions-001"],
+                                                 "NodeGroups": [{}], "ClusterEnabled": False, "TransitEncryptionEnabled": True, "AutomaticFailover": "enabled"}]}))
+    elif command == "elasticache describe-cache-clusters":
+        print(json.dumps({"CacheClusters": [{"Engine": "redis", "EngineVersion": "7.1", "CacheSubnetGroupName": "cache-subnets", "CacheNodeType": "cache.r7g.large"}]}))
+    elif command == "elasticache describe-cache-subnet-groups":
+        print(json.dumps({"CacheSubnetGroups": [{"VpcId": "vpc-cluster"}]}))
+    elif command == "dynamodb describe-table":
+        fail("An error occurred (AccessDeniedException) when calling the DescribeTable operation: User is not authorized to perform: dynamodb:DescribeTable")
+    elif command == "s3api get-bucket-location":
+        if option(args, "--bucket") == "missing-bucket":
+            fail("An error occurred (NoSuchBucket) when calling the GetBucketLocation operation: The specified bucket does not exist")
+        print(json.dumps({"LocationConstraint": "us-west-2"}))
+    elif command == "s3 cp":
+        destination = next(arg for arg in args if arg.startswith("s3://"))
+        bucket, _, key = destination[5:].partition("/")
+        if bucket == "denied-bucket":
+            fail("upload failed: - to s3://denied-bucket/x An error occurred (AccessDenied) when calling the PutObject operation: Access Denied", 1)
+        target = Path(os.environ["FAKE_S3_DIR"]) / bucket / key
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(sys.stdin.read())
     else:
         fail(f"fake aws does not implement: {' '.join(args)}", 2)
 

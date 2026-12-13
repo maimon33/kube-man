@@ -317,7 +317,32 @@ real shell, Google-identity RBAC.
 - UI: `app/ClusterViews.tsx` (insights strip, workloads table, detail panel, flow view,
   terminal command lists), `app/clusterData.ts` (polling hook), renew-credentials popup.
 
+## Nodes, YAML editing, AWS dependency checks, audit archive (2026-12-13)
+
+- `docker/kubeman_nodes.py`: `nodes` (inventory + requests/limits from pod specs,
+  metrics-server node usage, kubelet `stats/summary` for up to 40 nodes in parallel,
+  network rates from the previous sample only), `node_detail`, `node_action`
+  (cordon/uncordon/drain --ignore-daemonsets --delete-emptydir-data --timeout=150s).
+- `docker/kubeman_edit.py` (PyYAML, `py3-yaml` in the image): cleaned YAML, review via
+  `kubectl replace --dry-run=server`, apply via `kubectl replace` (resourceVersion guard),
+  versions in `~/.kubeman/versions/<context>/<ns>/<kind>/<name>/`, restore.
+- `docker/kubeman_awsdeps.py`: per-dependency Describe calls in the cluster's
+  account/region (ARN / URL / host decide), VPC compared with the cluster's, cached 2 min.
+- Audit: identity service owns the store (`audit_events` + source/outcome/cluster/ip,
+  `settings` table); `POST /internal/audit` (private network only: refused when forwarded
+  or without `X-KubeMan-Internal`; the gateway 404s `/internal/*`), `GET /api/audit`
+  (filters, paging), `/api/audit/export`, `/api/audit/stats`, `GET/PATCH
+  /api/settings/audit` (`settings:manage`), hourly retention pruning that keeps unshipped
+  events. `docker/kubeman_audit.py` in kubeman-aws queues events (outbox file if the
+  identity service is down) and ships to S3 (`aws s3 cp -`, SSE-S3). The gateway now
+  passes `X-KubeMan-User` (from the auth check only) on every write route.
+- UI: `app/NodesView.tsx` (Nodes tile, node panel), `app/AuditAdmin.tsx` (audit list,
+  settings), YAML editor and versions in the detail panel, dependency badges in the flow,
+  five-tile layout. The fake "storage" admin section was removed.
+
 ## Session log
+
+- 2026-12-13 — Nodes tile; YAML edit/review/apply with versions; AWS dependency checks; full audit log with retention and S3 archive.
 
 - 2026-12-13 — Workload detail panel with actions and logs; inbound/outbound flow with AWS dependencies and PVCs; terminal tool tabs and AWS identity; renew-credentials popup.
 

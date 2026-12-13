@@ -19,7 +19,7 @@ NOW = "2026-12-12T18:00:00Z"
 
 
 def meta(name, namespace=None, labels=None, owner=None, created="2026-12-12T14:00:00Z"):
-    item = {"name": name, "creationTimestamp": created}
+    item = {"name": name, "creationTimestamp": created, "resourceVersion": "1001", "uid": f"uid-{name}"}
     if namespace:
         item["namespace"] = namespace
     if labels:
@@ -68,8 +68,24 @@ CLUSTER = [
     {"kind": "Namespace", "metadata": meta("default")},
     {"kind": "Namespace", "metadata": meta("kube-system")},
     {"kind": "Namespace", "metadata": meta("shop")},
-    {"kind": "Node", "metadata": meta("ip-10-0-4-21"), "status": {"conditions": [{"type": "Ready", "status": "True"}]}},
-    {"kind": "Node", "metadata": meta("ip-10-0-5-88"), "status": {"conditions": [{"type": "Ready", "status": "False"}]}},
+    {"kind": "Node", "metadata": meta("ip-10-0-4-21", labels={
+        "eks.amazonaws.com/nodegroup": "general", "eks.amazonaws.com/capacityType": "ON_DEMAND", "node.kubernetes.io/instance-type": "m6i.large",
+        "topology.kubernetes.io/zone": "eu-central-1a", "topology.kubernetes.io/region": "eu-central-1"}),
+     "spec": {"providerID": "aws:///eu-central-1a/i-0aaa1111bbbb2222c"},
+     "status": {"conditions": [{"type": "Ready", "status": "True"}, {"type": "MemoryPressure", "status": "False"}, {"type": "DiskPressure", "status": "False"}],
+                "allocatable": {"cpu": "1930m", "memory": "7134240Ki", "pods": "29", "ephemeral-storage": "76224326324"},
+                "capacity": {"cpu": "2", "memory": "8018976Ki", "pods": "29"},
+                "addresses": [{"type": "InternalIP", "address": "10.0.4.21"}],
+                "nodeInfo": {"kubeletVersion": "v1.31.3-eks-abc", "osImage": "Amazon Linux 2023", "kernelVersion": "6.1.0", "containerRuntimeVersion": "containerd://1.7.22", "architecture": "amd64"},
+                "images": [{"names": ["public.ecr.aws/nginx/nginx:1.27"], "sizeBytes": 70000000}]}},
+    {"kind": "Node", "metadata": meta("ip-10-0-5-88", labels={
+        "karpenter.sh/nodepool": "spot-pool", "karpenter.sh/capacity-type": "spot", "node.kubernetes.io/instance-type": "c7g.xlarge",
+        "topology.kubernetes.io/zone": "eu-central-1b"}),
+     "spec": {"providerID": "aws:///eu-central-1b/i-0ccc3333dddd4444e", "unschedulable": True,
+              "taints": [{"key": "node.kubernetes.io/unschedulable", "effect": "NoSchedule"}]},
+     "status": {"conditions": [{"type": "Ready", "status": "False", "message": "Kubelet stopped posting node status."}],
+                "allocatable": {"cpu": "3920m", "memory": "7500Mi", "pods": "58"}, "capacity": {"cpu": "4", "memory": "8Gi", "pods": "58"},
+                "nodeInfo": {"kubeletVersion": "v1.29.8-eks-abc", "architecture": "arm64"}}},
     {"kind": "ReplicaSet", "metadata": {**meta("payments-api-6fb4d", "shop", owner=("Deployment", "payments-api")), "annotations": {"deployment.kubernetes.io/revision": "3"}},
      "spec": {"template": template({"app": "payments"}, PAYMENTS)}, "status": {"replicas": 1}},
     {"kind": "ReplicaSet", "metadata": meta("orders-api-79cc8", "shop", owner=("Deployment", "orders-api"))},
@@ -125,7 +141,7 @@ CLUSTER = [
 KINDS = {"namespaces": "Namespace", "nodes": "Node", "pods": "Pod", "replicasets": "ReplicaSet", "deployments": "Deployment",
          "statefulsets": "StatefulSet", "daemonsets": "DaemonSet", "services": "Service", "ingresses": "Ingress", "events": "Event",
          "jobs": "Job", "cronjobs": "CronJob", "configmaps": "ConfigMap", "serviceaccounts": "ServiceAccount",
-         "persistentvolumeclaims": "PersistentVolumeClaim", "horizontalpodautoscalers": "HorizontalPodAutoscaler"}
+         "persistentvolumeclaims": "PersistentVolumeClaim", "horizontalpodautoscalers": "HorizontalPodAutoscaler", "node": "Node"}
 CLUSTER_SCOPED = {"Namespace", "Node"}
 
 
@@ -152,6 +168,25 @@ def main():
         if path == "/version":
             print(json.dumps({"major": "1", "minor": "31", "gitVersion": "v1.31.4-eks-test", "platform": "linux/amd64"}))
             return 0
+        if path == "/apis/metrics.k8s.io/v1beta1/nodes" and not os.environ.get("FAKE_KUBECTL_NO_METRICS"):
+            print(json.dumps({"items": [{"metadata": {"name": "ip-10-0-4-21"}, "usage": {"cpu": "850m", "memory": "3Gi"}}]}))
+            return 0
+        if path.startswith("/api/v1/nodes/") and path.endswith("/proxy/stats/summary"):
+            node = path.split("/")[4]
+            if node != "ip-10-0-4-21":
+                print("Error from server (ServiceUnavailable): the server is currently unable to handle the request", file=sys.stderr)
+                return 1
+            counter_file = os.environ.get("FAKE_KUBECTL_NET")
+            step = 0
+            if counter_file:
+                step = int(open(counter_file).read()) if os.path.exists(counter_file) else 0
+                open(counter_file, "w").write(str(step + 1))
+            print(json.dumps({"node": {"nodeName": node, "cpu": {"usageNanoCores": 850000000}, "memory": {"workingSetBytes": 3221225472, "availableBytes": 4000000000},
+                                       "network": {"interfaces": [{"name": "eth0", "rxBytes": 1000000 + step * 5000000, "txBytes": 500000 + step * 1000000}]},
+                                       "fs": {"capacityBytes": 85899345920, "usedBytes": 77309411328, "availableBytes": 8589934592, "inodes": 5000000, "inodesFree": 4000000},
+                                       "runtime": {"imageFs": {"capacityBytes": 85899345920, "usedBytes": 30000000000}},
+                                       "rlimit": {"maxpid": 4194304, "curproc": 412}}, "pods": []}))
+            return 0
         if path.startswith("/apis/metrics.k8s.io/") and not os.environ.get("FAKE_KUBECTL_NO_METRICS"):
             namespace = path.split("/namespaces/")[1].split("/")[0] if "/namespaces/" in path else None
             items = [{"metadata": {"name": p["metadata"]["name"], "namespace": p["metadata"]["namespace"]},
@@ -162,7 +197,7 @@ def main():
             return 0
         print("Error from server (NotFound): the server could not find the requested resource", file=sys.stderr)
         return 1
-    verb = next((arg for arg in args if arg in ("get", "logs", "rollout", "scale", "delete", "create")), "get")
+    verb = next((arg for arg in args if arg in ("get", "logs", "rollout", "scale", "delete", "create", "cordon", "uncordon", "drain", "replace")), "get")
     if verb != "get":
         return change(args, verb)
     rest = args[args.index("get") + 1:]
@@ -211,15 +246,46 @@ def change(args, verb):
         lines = [f"2026-12-12T17:{i // 60:02d}:{i % 60:02d}Z {'previous ' if '--previous' in rest else ''}line {i}" for i in range(500)]
         print("\n".join(lines[-tail:]))
         return 0
+    if verb == "replace":
+        obj = json.loads(sys.stdin.read())
+        meta_in = obj.get("metadata") or {}
+        live = next((item for item in CLUSTER if item["kind"] == obj.get("kind") and item["metadata"]["name"] == meta_in.get("name")
+                     and item["metadata"].get("namespace") == meta_in.get("namespace")), None)
+        if not live:
+            print(f'Error from server (NotFound): "{meta_in.get("name")}" not found', file=sys.stderr)
+            return 1
+        if meta_in.get("resourceVersion") and meta_in["resourceVersion"] != live["metadata"]["resourceVersion"]:
+            print(f'Error from server (Conflict): Operation cannot be fulfilled on {obj["kind"].lower()}s "{meta_in["name"]}": the object has been modified; please apply your changes to the latest version and try again', file=sys.stderr)
+            return 1
+        if (obj.get("spec") or {}).get("replicas") == -1:
+            print(f'The {obj["kind"]} "{meta_in["name"]}" is invalid: spec.replicas: Invalid value: -1: must be greater than or equal to 0', file=sys.stderr)
+            return 1
+        if os.environ.get("FAKE_KUBECTL_READONLY"):
+            print(f'Error from server (Forbidden): {obj["kind"].lower()}s.apps "{meta_in["name"]}" is forbidden: User "kubeman" cannot update resource', file=sys.stderr)
+            return 1
+        result = json.loads(json.dumps(obj))
+        result["metadata"] = {**live["metadata"], **meta_in, "resourceVersion": "1001" if "--dry-run=server" in rest else "1002",
+                              "managedFields": [{"manager": "kubectl"}]}
+        result["status"] = live.get("status", {})
+        if "--dry-run=server" not in rest and log:
+            with open(log, "a") as handle:
+                handle.write(json.dumps(["replace", obj["kind"], meta_in["name"]]) + "\n")
+        print(json.dumps(result))
+        return 0
     if os.environ.get("FAKE_KUBECTL_READONLY"):
         print(f'Error from server (Forbidden): deployments.apps "x" is forbidden: User "kubeman" cannot patch resource', file=sys.stderr)
         return 1
     if log:
         with open(log, "a") as handle:
             handle.write(json.dumps(rest) + "\n")
-    messages = {"rollout": f"{rest[2]} {'restarted' if rest[1] == 'restart' else 'rolled back'}", "scale": f"{rest[1]} scaled",
-                "delete": f'pod "{rest[2]}" deleted', "create": f"job.batch/{rest[2]} created"}
-    print(messages[verb])
+    if verb == "drain" and os.environ.get("FAKE_KUBECTL_PDB"):
+        print(f"node/{rest[1]} cordoned", flush=True)
+        print('error when evicting pods/"orders-api-79cc8-mm2lp" -n "shop" (will retry after 5s): Cannot evict pod as it would violate the pod\'s disruption budget.', file=sys.stderr)
+        return 1
+    messages = {"rollout": lambda: f"{rest[2]} {'restarted' if rest[1] == 'restart' else 'rolled back'}", "scale": lambda: f"{rest[1]} scaled",
+                "delete": lambda: f'pod "{rest[2]}" deleted', "create": lambda: f"job.batch/{rest[2]} created",
+                "cordon": lambda: f"node/{rest[1]} cordoned", "uncordon": lambda: f"node/{rest[1]} uncordoned", "drain": lambda: f"node/{rest[1]} drained"}
+    print(messages[verb]())
     return 0
 
 

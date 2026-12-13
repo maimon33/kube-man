@@ -144,7 +144,17 @@ def init_db():
                 target TEXT,
                 detail TEXT
             );
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
         """)
+        # Audit columns added after the first release.
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(audit_events)")}
+        for column in ("source", "outcome", "cluster", "ip"):
+            if column not in columns:
+                conn.execute(f"ALTER TABLE audit_events ADD COLUMN {column} TEXT")
+        conn.execute("CREATE INDEX IF NOT EXISTS audit_events_at ON audit_events(at)")
         for role_id, (name, description, permissions) in SYSTEM_ROLES.items():
             conn.execute(
                 """INSERT INTO roles (id, name, description, is_system, permissions, created_at)
@@ -173,11 +183,255 @@ def seed_owner(conn):
     )
 
 
-def audit(conn, actor, action, target="", detail=None):
+def audit(conn, actor, action, target="", detail=None, *, source="identity", outcome="ok", cluster="", ip="", at=None):
     conn.execute(
-        "INSERT INTO audit_events (at, actor, action, target, detail) VALUES (?, ?, ?, ?, ?)",
-        (now_ts(), actor, action, target, json.dumps(detail) if detail else None),
+        "INSERT INTO audit_events (at, actor, action, target, detail, source, outcome, cluster, ip) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (at or now_ts(), actor, action, target, json.dumps(detail) if detail else None, source, outcome, cluster or None, ip or None),
     )
+
+
+# ------------------------------------------------------------------ audit ---
+# One log for every change: identity events are written here directly; the
+# cluster service (kubeman-aws) sends its events to /internal/audit. Settings
+# hold local retention and the S3 archive, which kubeman-aws ships to (it has
+# the AWS CLI and the saved credentials) and reports back on.
+
+AUDIT_DEFAULTS = {
+    "retentionDays": 365,
+    "s3": {"enabled": False, "bucket": "", "prefix": "kubeman/audit/", "region": "", "credentialId": "", "intervalMinutes": 15},
+}
+S3_STATUS_KEYS = ("lastShippedId", "lastShippedAt", "lastObject", "lastError", "lastAttemptAt", "shippedTotal")
+AUDIT_CATEGORIES = {
+    "signin": ("login", "logout"),
+    "access": ("user.", "role.", "system."),
+    "kubernetes": ("k8s.",),
+    "connections": ("connection.", "access."),
+    "credentials": ("credentials.", "aws."),
+    "settings": ("settings.",),
+}
+AUDIT_ACTION = re.compile(r"^[a-z0-9_.-]{1,60}$")
+BUCKET_NAME = re.compile(r"^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$")
+AWS_REGION = re.compile(r"^[a-z]{2}(-[a-z]+)+-\d$")
+
+
+def get_setting(conn, key, default):
+    row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+    try:
+        return json.loads(row["value"]) if row else default
+    except json.JSONDecodeError:
+        return default
+
+
+def set_setting(conn, key, value):
+    conn.execute("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                 (key, json.dumps(value)))
+
+
+def audit_settings(conn):
+    saved = get_setting(conn, "audit", {})
+    settings = {"retentionDays": saved.get("retentionDays", AUDIT_DEFAULTS["retentionDays"]),
+                "s3": {**AUDIT_DEFAULTS["s3"], **(saved.get("s3") or {})}}
+    status = get_setting(conn, "audit_s3_status", {})
+    settings["s3Status"] = {key: status.get(key, 0 if key in ("lastShippedId", "lastShippedAt", "lastAttemptAt", "shippedTotal") else "")
+                            for key in S3_STATUS_KEYS}
+    return settings
+
+
+def update_audit_settings(conn, actor, body):
+    current = audit_settings(conn)
+    retention = body.get("retentionDays", current["retentionDays"])
+    if not isinstance(retention, int) or not (retention == 0 or 7 <= retention <= 3650):
+        raise ValueError("Retention must be 0 (keep forever) or 7–3650 days")
+    s3_in = body.get("s3") or {}
+    s3 = dict(current["s3"])
+    for key in ("enabled", "bucket", "prefix", "region", "credentialId", "intervalMinutes"):
+        if key in s3_in:
+            s3[key] = s3_in[key]
+    s3["enabled"] = bool(s3["enabled"])
+    s3["bucket"] = str(s3["bucket"]).strip()
+    s3["prefix"] = str(s3["prefix"]).strip().lstrip("/")
+    if s3["prefix"] and not s3["prefix"].endswith("/"):
+        s3["prefix"] += "/"
+    s3["region"] = str(s3["region"]).strip()
+    s3["credentialId"] = str(s3["credentialId"]).strip()
+    if s3["bucket"] and not BUCKET_NAME.match(s3["bucket"]):
+        raise ValueError("That is not a valid S3 bucket name")
+    if len(s3["prefix"]) > 200 or not re.match(r"^[A-Za-z0-9!_.*'()/-]*$", s3["prefix"]):
+        raise ValueError("Use letters, digits and / _ . - in the prefix")
+    if s3["region"] and not AWS_REGION.match(s3["region"]):
+        raise ValueError("That is not an AWS region (for example eu-central-1)")
+    if s3["credentialId"] and not re.match(r"^[a-z0-9-]{1,60}$", s3["credentialId"]):
+        raise ValueError("Unknown credentials")
+    try:
+        s3["intervalMinutes"] = int(s3["intervalMinutes"])
+    except (TypeError, ValueError):
+        raise ValueError("Interval must be a number of minutes") from None
+    if not 5 <= s3["intervalMinutes"] <= 1440:
+        raise ValueError("Ship every 5–1440 minutes")
+    if s3["enabled"] and not s3["bucket"]:
+        raise ValueError("Choose a bucket before turning the S3 archive on")
+    changes = {}
+    if retention != current["retentionDays"]:
+        changes["retentionDays"] = {"from": current["retentionDays"], "to": retention}
+    for key, value in s3.items():
+        if value != current["s3"].get(key):
+            changes[f"s3.{key}"] = {"from": current["s3"].get(key), "to": value}
+    set_setting(conn, "audit", {"retentionDays": retention, "s3": s3})
+    if s3["enabled"] and (not current["s3"]["enabled"] or s3["bucket"] != current["s3"]["bucket"] or s3["prefix"] != current["s3"]["prefix"]):
+        # A new destination starts with events that are still kept locally.
+        status = get_setting(conn, "audit_s3_status", {})
+        oldest = conn.execute("SELECT MIN(id) AS id FROM audit_events").fetchone()["id"] or 1
+        status.update({"lastShippedId": max(0, oldest - 1), "lastError": ""})
+        set_setting(conn, "audit_s3_status", status)
+    if changes:
+        audit(conn, actor["email"], "settings.audit_changed", "audit", changes)
+    return audit_settings(conn)
+
+
+def prune_audit(conn):
+    """Drop events past retention; never ones the S3 archive hasn't received."""
+    settings = audit_settings(conn)
+    days = settings["retentionDays"]
+    if not days:
+        return 0
+    cutoff = now_ts() - days * 86400
+    if settings["s3"]["enabled"]:
+        cursor = conn.execute("DELETE FROM audit_events WHERE at < ? AND id <= ?", (cutoff, settings["s3Status"]["lastShippedId"]))
+    else:
+        cursor = conn.execute("DELETE FROM audit_events WHERE at < ?", (cutoff,))
+    return cursor.rowcount
+
+
+def audit_row(row):
+    return {
+        "id": row["id"], "at": row["at"], "actor": row["actor"], "action": row["action"], "target": row["target"],
+        "detail": json.loads(row["detail"]) if row["detail"] else None, "source": row["source"] or "identity",
+        "outcome": row["outcome"] or "ok", "cluster": row["cluster"] or "", "ip": row["ip"] or "",
+    }
+
+
+def audit_query(query):
+    """WHERE clause and parameters for the audit filters in a query string."""
+    def first(name):
+        return (query.get(name) or [""])[0].strip()
+
+    clauses, params = [], []
+    category = first("category")
+    if category in AUDIT_CATEGORIES:
+        parts = []
+        for prefix in AUDIT_CATEGORIES[category]:
+            parts.append("action LIKE ?" if prefix.endswith(".") else "(action = ? OR action LIKE ?)")
+            params += [prefix + "%"] if prefix.endswith(".") else [prefix, prefix + ".%"]
+        clauses.append("(" + " OR ".join(parts) + ")")
+    for name, column in (("actor", "actor"), ("outcome", "outcome"), ("cluster", "cluster"), ("action", "action")):
+        value = first(name)
+        if value:
+            clauses.append(f"{column} = ?" if name != "outcome" or value != "ok" else "(outcome = 'ok' OR outcome IS NULL)")
+            if name != "outcome" or value != "ok":
+                params.append(value)
+    text = first("q")
+    if text:
+        like = "%" + text.replace("%", "").replace("_", "") + "%"
+        clauses.append("(actor LIKE ? OR action LIKE ? OR target LIKE ? OR detail LIKE ? OR cluster LIKE ?)")
+        params += [like] * 5
+    for name, op in (("since", ">="), ("until", "<="), ("before", "<")):
+        value = first(name)
+        if value:
+            if not value.isdigit():
+                raise ValueError(f"Invalid {name}")
+            clauses.append(f"{'id' if name == 'before' else 'at'} {op} ?")
+            params.append(int(value))
+    return (" WHERE " + " AND ".join(clauses)) if clauses else "", params
+
+
+def list_audit(conn, limit, query=None):
+    where, params = audit_query(query or {})
+    rows = conn.execute(f"SELECT * FROM audit_events{where} ORDER BY id DESC LIMIT ?", (*params, limit)).fetchall()
+    events = [audit_row(row) for row in rows]
+    return {"events": events, "nextBefore": events[-1]["id"] if len(events) == limit else None}
+
+
+def audit_stats(conn):
+    row = conn.execute("SELECT COUNT(*) AS n, MIN(at) AS oldest FROM audit_events").fetchone()
+    settings = audit_settings(conn)
+    pending = conn.execute("SELECT COUNT(*) AS n FROM audit_events WHERE id > ?", (settings["s3Status"]["lastShippedId"],)).fetchone()["n"]
+    actors = [r["actor"] for r in conn.execute("SELECT DISTINCT actor FROM audit_events WHERE actor IS NOT NULL ORDER BY actor LIMIT 200")]
+    clusters = [r["cluster"] for r in conn.execute("SELECT DISTINCT cluster FROM audit_events WHERE cluster IS NOT NULL ORDER BY cluster LIMIT 200")]
+    try:
+        size = DB_FILE.stat().st_size
+    except OSError:
+        size = 0
+    return {"count": row["n"], "oldestAt": row["oldest"] or 0, "dbBytes": size, "settings": settings,
+            "s3Pending": pending if settings["s3"]["enabled"] else 0, "actors": actors, "clusters": clusters,
+            "categories": list(AUDIT_CATEGORIES)}
+
+
+def ingest_audit(conn, events):
+    """Events from the cluster service; fields are bounded and validated."""
+    if not isinstance(events, list) or not 1 <= len(events) <= 100:
+        raise ValueError("Send 1–100 events")
+    now = now_ts()
+    for event in events:
+        if not isinstance(event, dict) or not AUDIT_ACTION.match(str(event.get("action", ""))):
+            raise ValueError("Invalid audit event")
+        detail = event.get("detail")
+        if detail is not None and not isinstance(detail, dict):
+            detail = {"value": str(detail)[:2000]}
+        if detail and len(json.dumps(detail)) > 65536:
+            detail = {"truncated": True, "keys": list(detail)[:20]}
+        at = event.get("at")
+        at = at if isinstance(at, int) and abs(at - now) < 86400 * 7 else now
+        outcome = event.get("outcome") if event.get("outcome") in ("ok", "failed", "denied") else "ok"
+        audit(conn, str(event.get("actor") or "system")[:200], event["action"], str(event.get("target") or "")[:500], detail,
+              source=str(event.get("source") or "cluster")[:20], outcome=outcome, cluster=str(event.get("cluster") or "")[:200],
+              ip=str(event.get("ip") or "")[:64], at=at)
+    return len(events)
+
+
+def audit_pending(conn, limit):
+    settings = audit_settings(conn)
+    rows = conn.execute("SELECT * FROM audit_events WHERE id > ? ORDER BY id ASC LIMIT ?",
+                        (settings["s3Status"]["lastShippedId"], limit)).fetchall()
+    return {"s3": settings["s3"], "status": settings["s3Status"], "events": [audit_row(row) for row in rows]}
+
+
+def audit_shipped(conn, body):
+    status = get_setting(conn, "audit_s3_status", {})
+    status["lastAttemptAt"] = now_ts()
+    if body.get("error"):
+        status["lastError"] = str(body["error"])[:500]
+    else:
+        last = int(body.get("lastId") or 0)
+        if last > int(status.get("lastShippedId") or 0):
+            status["shippedTotal"] = int(status.get("shippedTotal") or 0) + int(body.get("count") or 0)
+            status["lastShippedId"] = last
+            status["lastShippedAt"] = now_ts()
+            status["lastObject"] = str(body.get("object") or "")[:500]
+        status["lastError"] = ""
+    set_setting(conn, "audit_s3_status", status)
+    return status
+
+
+def export_audit(conn, query, fmt):
+    where, params = audit_query(query)
+    rows = conn.execute(f"SELECT * FROM audit_events{where} ORDER BY id DESC LIMIT 50000", params).fetchall()
+    events = [audit_row(row) for row in rows]
+    if fmt == "jsonl":
+        return "\n".join(json.dumps(event) for event in events) + "\n", "application/x-ndjson"
+    import csv
+    import io
+    out = io.StringIO()
+    writer = csv.writer(out)
+    writer.writerow(["id", "time_utc", "actor", "action", "outcome", "cluster", "target", "source", "ip", "detail"])
+    for event in events:
+        writer.writerow([event["id"], datetime.fromtimestamp(event["at"], timezone.utc).isoformat(), event["actor"], event["action"],
+                         event["outcome"], event["cluster"], event["target"], event["source"], event["ip"],
+                         json.dumps(event["detail"]) if event["detail"] else ""])
+    return out.getvalue(), "text/csv"
+
+
+def client_ip(headers):
+    return (headers.get("Cf-Connecting-Ip") or (headers.get("X-Forwarded-For") or "").split(",")[0]).strip()[:64]
 
 
 # ------------------------------------------------------------ system state ---
@@ -279,7 +533,7 @@ def create_session(conn, user_id):
     return token
 
 
-def authorize_google_profile(profile):
+def authorize_google_profile(profile, ip=""):
     """Match a verified Google identity to a user and open a session."""
     config = read_state()
     email = str(profile.get("email", "")).strip().lower()
@@ -291,10 +545,10 @@ def authorize_google_profile(profile):
     with tx() as conn:
         user = conn.execute("SELECT * FROM users WHERE email = ?", (email,)).fetchone()
         if user and user["status"] == "disabled":
-            audit(conn, email, "login.denied", email, {"reason": "disabled"})
+            audit(conn, email, "login.denied", email, {"reason": "disabled"}, outcome="denied", ip=ip)
             denied = "This account has been disabled"
         elif not user and (not allowed_domain or not email.endswith("@" + allowed_domain)):
-            audit(conn, email, "login.denied", email, {"reason": "not_invited"})
+            audit(conn, email, "login.denied", email, {"reason": "not_invited"}, outcome="denied", ip=ip)
             denied = "This Google account is not allowed to access KubeMan"
         else:
             if not user:
@@ -311,7 +565,7 @@ def authorize_google_profile(profile):
                 (now_ts(), str(profile.get("name") or ""), user_id),
             )
             token = create_session(conn, user_id)
-            audit(conn, email, "login", email)
+            audit(conn, email, "login", email, ip=ip)
     if denied:
         raise PermissionError(denied)
     return token
@@ -579,12 +833,6 @@ def delete_role(conn, actor, role_id):
     audit(conn, actor["email"], "role.deleted", role_id)
 
 
-def list_audit(conn, limit):
-    rows = conn.execute("SELECT * FROM audit_events ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
-    return [{
-        "id": row["id"], "at": row["at"], "actor": row["actor"], "action": row["action"],
-        "target": row["target"], "detail": json.loads(row["detail"]) if row["detail"] else None,
-    } for row in rows]
 
 
 # ------------------------------------------------------------------- HTTP ---
@@ -622,6 +870,12 @@ class Handler(BaseHTTPRequestHandler):
         if permission and permission not in user["permissions"]:
             raise ApiError(403, "You do not have permission to do this")
         return user
+
+    def internal(self):
+        """Service-to-service calls on the private network. The gateway never
+        routes /internal/*, and anything it proxies carries X-Forwarded-For."""
+        if self.headers.get("X-Forwarded-For") or self.headers.get("Cf-Connecting-Ip") or self.headers.get("X-KubeMan-Internal") != "1":
+            raise ApiError(404, "Not found")
 
     def check_csrf(self):
         """State-changing requests must come from the console itself."""
@@ -697,7 +951,34 @@ class Handler(BaseHTTPRequestHandler):
             self.require("audit:view")
             limit = min(max(int(query.get("limit", ["100"])[0]), 1), 500)
             with tx() as conn:
-                return self.respond(200, {"events": list_audit(conn, limit)})
+                return self.respond(200, list_audit(conn, limit, query))
+        if path == "/api/audit/stats":
+            self.require("audit:view")
+            with tx() as conn:
+                return self.respond(200, audit_stats(conn))
+        if path == "/api/audit/export":
+            self.require("audit:view")
+            fmt = "jsonl" if query.get("format", ["csv"])[0] == "jsonl" else "csv"
+            with tx() as conn:
+                text, content_type = export_audit(conn, query, fmt)
+            body = text.encode()
+            self.send_response(200)
+            self.send_header("Content-Type", f"{content_type}; charset=utf-8")
+            self.send_header("Content-Disposition", f'attachment; filename="kubeman-audit-{datetime.now(timezone.utc):%Y%m%d-%H%M}.{fmt}"')
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if path == "/api/settings/audit":
+            self.require("audit:view")
+            with tx() as conn:
+                return self.respond(200, audit_settings(conn))
+        if path == "/internal/audit/pending":
+            self.internal()
+            limit = min(max(int(query.get("limit", ["1000"])[0]), 1), 5000)
+            with tx() as conn:
+                return self.respond(200, audit_pending(conn, limit))
         raise ApiError(404, "Not found")
 
     def handle_google_callback(self, query):
@@ -716,7 +997,7 @@ class Handler(BaseHTTPRequestHandler):
         clear_state = f"kubeman_oauth_state=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0{self.secure_cookie()}"
         try:
             profile = exchange_google_code(self.headers, code)
-            session_token = authorize_google_profile(profile)
+            session_token = authorize_google_profile(profile, client_ip(self.headers))
             OAUTH_STATE_FILE.unlink(missing_ok=True)
             return self.redirect(home, [
                 f"kubeman_session={session_token}; HttpOnly; SameSite=Lax; Path=/; Max-Age={SESSION_SECONDS}{self.secure_cookie()}",
@@ -742,10 +1023,21 @@ class Handler(BaseHTTPRequestHandler):
         path = urllib.parse.urlparse(self.path).path
         if path == "/initialize":
             return self.respond(200, initialize(self.read_body()))
+        if path == "/internal/audit":
+            self.internal()
+            with tx() as conn:
+                return self.respond(200, {"stored": ingest_audit(conn, self.read_body(limit=1048576).get("events"))})
+        if path == "/internal/audit/shipped":
+            self.internal()
+            with tx() as conn:
+                return self.respond(200, audit_shipped(conn, self.read_body()))
         self.check_csrf()
         if path == "/logout":
             token = cookie_value(self.headers, "kubeman_session")
+            user = session_user(self.headers)
             with tx() as conn:
+                if user:
+                    audit(conn, user["email"], "logout", user["email"], ip=client_ip(self.headers))
                 conn.execute("DELETE FROM sessions WHERE token_hash = ?", (hashlib.sha256(token.encode()).hexdigest(),))
             return self.respond(200, {"ok": True}, [f"kubeman_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0{self.secure_cookie()}"])
         if path == "/api/users":
@@ -775,6 +1067,10 @@ class Handler(BaseHTTPRequestHandler):
             with tx() as conn:
                 update_role(conn, actor, match.group(1), self.read_body())
                 return self.respond(200, {"roles": list_roles(conn)})
+        if path == "/api/settings/audit":
+            actor = self.require("settings:manage")
+            with tx() as conn:
+                return self.respond(200, update_audit_settings(conn, actor, self.read_body()))
         raise ApiError(404, "Not found")
 
     def handle_delete(self):
@@ -805,4 +1101,16 @@ if __name__ == "__main__":
         print(f" {code}", flush=True)
         print(" Open KubeMan in your browser and enter this code.", flush=True)
         print("=" * 68 + "\n", flush=True)
+    def retention_loop():
+        while True:
+            try:
+                with tx() as conn:
+                    removed = prune_audit(conn)
+                if removed:
+                    print(f"Audit retention: removed {removed} old events", flush=True)
+            except Exception as error:  # Keep serving; try again next hour.
+                print(f"Audit retention failed: {error}", flush=True)
+            time.sleep(3600)
+
+    threading.Thread(target=retention_loop, daemon=True).start()
     ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()

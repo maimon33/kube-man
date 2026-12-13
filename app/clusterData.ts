@@ -39,8 +39,8 @@ export function useClusterData<T>(url: string, intervalMs: number, revision: num
   };
 }
 
-export /** "42s", "5m", "3h", "12d" since an ISO time. */
-function ago(iso: string) {
+/** "42s", "5m", "3h", "12d" since an ISO time. */
+export function ago(iso: string) {
   const seconds = Math.max(0, Math.round((Date.now() - new Date(iso).getTime()) / 1000));
   if (!iso || Number.isNaN(seconds)) return "—";
   return seconds < 60 ? `${seconds}s` : seconds < 3600 ? `${Math.floor(seconds / 60)}m` : seconds < 86400 ? `${Math.floor(seconds / 3600)}h` : `${Math.floor(seconds / 86400)}d`;

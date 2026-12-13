@@ -142,6 +142,28 @@ instance, and a route from it to the endpoint on 443.
 - **Terminal**: the kubectl / helm / aws tabs offer ready-made commands for the selected
   cluster and namespace. `aws` in the terminal acts as the connection (same saved keys,
   profile and role as kubectl), with `$KUBEMAN_EKS_CLUSTER` set.
+- **Nodes tile**: every node with what manages it (managed node group, Karpenter
+  pool, Auto Mode, Fargate), instance type, zone, spot/on-demand and EC2 instance; CPU,
+  memory and pod slots as used (metrics-server or kubelet) against requested and
+  allocatable; disk, image disk, network rates and PIDs from the kubelet stats summary
+  (needs `nodes/proxy`); conditions, taints and issues (pressure, nearly full, kubelet
+  version skew). Live only, refreshed every 15 s. The node panel lists its pods with
+  requests and usage, events, labels and images, and can cordon, uncordon and drain
+  (DaemonSet pods stay; PodDisruptionBudgets are respected).
+- **YAML editing** (`resources:manage`): Edit → Review (server-side dry run, diff
+  against live) → Apply (`kubectl replace`, refused if the object changed meanwhile).
+  The previous state is kept as a version (last 25 per object) and can be restored.
+- **AWS dependencies** in the flow are looked up with the connection's identity, only in
+  the cluster's own account and region: status and key numbers (RDS/Aurora, ElastiCache,
+  SQS depth and DLQ, DynamoDB, S3 region, OpenSearch, MSK, Lambda, Secrets Manager
+  metadata, ...), and whether they sit in the cluster's VPC. Anything elsewhere is shown
+  as "not checked". Read-only describe calls; secret values and messages are never read.
+- **Audit log** (Administration): sign-ins, member and role changes, every cluster
+  change (with YAML diffs), connection, access and credential changes and settings, with
+  who, cluster, outcome and source IP. Search, filter, expand, export CSV / JSONL.
+  Retention (days, or forever) prunes hourly; the optional **S3 archive** uploads new
+  events as encrypted JSON-lines objects on an interval, with saved credentials or the
+  server's identity, and pruning never drops events that haven't reached S3.
 - When saved AWS keys expire or are rejected, a small "Renew credentials" card pops up
   on the workspace: paste new keys there and every tunnel and view using them recovers.
 

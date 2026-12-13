@@ -3,6 +3,7 @@
 import { useMemo, useState } from "react";
 
 import { api } from "./api";
+import { DiffView } from "./AuditAdmin";
 import { ago, useClusterData } from "./clusterData";
 
 /** An object the detail panel can open (docker/kubeman_k8s.py RESOURCES). */
@@ -131,7 +132,7 @@ export function DetailPanel({ context, target, canManage, canTerminal, close, op
           : tab === "overview" ? <DetailOverview data={data} open={open} canManage={canManage} busy={busy} rollback={(item) => act("rollback", { revision: item.revision }, `Roll ${title} back to revision ${item.revision} (${item.images.join(", ")})?`)} showLogs={() => setTab("logs")} />
             : tab === "logs" ? <LogsPane context={context} namespace={target.namespace} pods={target.kind === "Pod" ? [{ name: target.name, containers: data.containers.map((c) => c.name), healthy: true, restarts: data.containers.reduce((sum, c) => sum + c.restarts, 0) }] : data.pods} canTerminal={canTerminal} runInTerminal={runInTerminal} />
               : tab === "events" ? <EventsList events={data.events} />
-                : tab === "yaml" ? <YamlPane query={query} />
+                : tab === "yaml" ? <YamlEditor context={context} target={target} canManage={canManage} notify={(message) => { notify(message); setRevision((value) => value + 1); }} />
                   : <HistoryList rows={data.history} />}
       </div>
     </aside>
@@ -222,10 +223,89 @@ function EventsList({ events }: { events: EventRow[] }) {
   return <div className="event-list">{events.map((event, index) => <div className="event" key={`${event.time}-${index}`}><span className="event-time" title={event.time ? new Date(event.time).toLocaleString() : ""}>{ago(event.time)}</span><i className={`event-dot ${event.type === "Warning" ? "warn" : ""}`} /><div className="event-text"><strong>{event.reason} · {event.kind.toLowerCase()}/{event.name}</strong><span>{event.message}{event.count > 1 ? ` (×${event.count})` : ""}</span></div></div>)}</div>;
 }
 
-function YamlPane({ query }: { query: string }) {
-  const view = useClusterData<{ yaml: string }>(`/_km/k8s/manifest?${query}`, 0, 0);
+type Editable = { yaml: string; resourceVersion: string; versions: VersionRow[] };
+type VersionRow = { id: string; at: string; user: string; action: string; added: number; removed: number };
+type VersionView = VersionRow & { before: string; after: string; diff: string };
+
+/** View the object's YAML; with write access, edit it: review a server-side
+ * dry-run diff, then apply. Every apply keeps the previous version. */
+function YamlEditor({ context, target, canManage, notify }: { context: string; target: ObjectRef; canManage: boolean; notify: (message: string) => void }) {
+  const [revision, setRevision] = useState(0);
+  const base = `context=${encodeURIComponent(context)}&namespace=${encodeURIComponent(target.namespace)}&kind=${encodeURIComponent(target.kind)}&name=${encodeURIComponent(target.name)}`;
+  const view = useClusterData<Editable>(`/_km/k8s/editable?${base}`, 0, revision);
+  const [draft, setDraft] = useState<string | null>(null);
+  const [review, setReview] = useState<{ text: string; diff: string; added: number; removed: number } | null>(null);
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState("");
+  const [openVersion, setOpenVersion] = useState("");
+  const body = { context, namespace: target.namespace, kind: target.kind, name: target.name };
+
+  async function send<T>(path: string, extra: Record<string, unknown>, name: string) {
+    setBusy(name); setError("");
+    try { return await api<T>(path, { method: "POST", body: { ...body, ...extra } }); }
+    catch (failure) { setError(failure instanceof Error ? failure.message : `${name} failed`); return null; }
+    finally { setBusy(""); }
+  }
+  async function doReview() {
+    if (draft === null) return;
+    const result = await send<{ diff: string; added: number; removed: number }>("/_km/k8s/review", { yaml: draft }, "review");
+    if (result) setReview({ text: draft, ...result });
+  }
+  async function doApply() {
+    if (!review || draft !== review.text) return;
+    if (!window.confirm(`Apply ${review.added} added / ${review.removed} removed line(s) to ${target.kind} ${target.name}?`)) return;
+    const result = await send<{ message: string }>("/_km/k8s/apply", { yaml: draft }, "apply");
+    if (result) { notify(result.message); setDraft(null); setReview(null); setRevision((value) => value + 1); }
+  }
+  async function doRestore(id: string) {
+    if (!window.confirm(`Put ${target.kind} ${target.name} back to how it was before this change? This is applied now, as a new version.`)) return;
+    const result = await send<{ message: string }>("/_km/k8s/restore", { version: id, side: "before" }, "restore");
+    if (result) { notify(result.message); setOpenVersion(""); setRevision((value) => value + 1); }
+  }
+
   if (!view.data) return view.error ? <div className="tile-state small"><p>{view.error}</p></div> : <div className="tile-state small"><i className="tile-spinner" /></div>;
-  return <div className="yaml-pane"><button className="secondary" onClick={() => navigator.clipboard?.writeText(view.data!.yaml).catch(() => undefined)}>Copy</button><pre className="logs-text">{view.data.yaml}</pre></div>;
+  const editing = draft !== null;
+  const reviewed = review && review.text === draft;
+  return <div className="yaml-editor">
+    <div className="yaml-bar">
+      {!editing ? <>
+        {canManage && <button className="primary" onClick={() => { setDraft(view.data!.yaml); setReview(null); setError(""); }}>Edit</button>}
+        <button className="secondary" onClick={() => navigator.clipboard?.writeText(view.data!.yaml).catch(() => undefined)}>Copy</button>
+        <span className="field-note">Status and server-managed fields are hidden.{canManage ? "" : " Your role can view only."}</span>
+      </> : <>
+        <button className="secondary" disabled={Boolean(busy)} onClick={doReview}>{busy === "review" ? "Checking with the cluster…" : "Review changes"}</button>
+        <button className="primary" disabled={Boolean(busy) || !reviewed || !review?.added && !review?.removed} onClick={doApply} title={reviewed ? "" : "Review the changes first"}>{busy === "apply" ? "Applying…" : "Apply"}</button>
+        <button className="secondary" disabled={Boolean(busy)} onClick={() => { setDraft(null); setReview(null); setError(""); }}>Cancel</button>
+        <span className="spacer" /><span className="field-note">Kind, name and namespace must stay; resourceVersion {view.data.resourceVersion} guards against overwriting someone else’s change.</span>
+      </>}
+    </div>
+    {editing ? <textarea className="yaml-text" value={draft} spellCheck={false} autoCapitalize="off" autoCorrect="off" aria-label="YAML"
+      onChange={(event) => setDraft(event.target.value)}
+      onKeyDown={(event) => {
+        if (event.key !== "Tab") return;
+        event.preventDefault();
+        const area = event.currentTarget; const start = area.selectionStart; const end = area.selectionEnd;
+        const next = `${area.value.slice(0, start)}  ${area.value.slice(end)}`;
+        setDraft(next);
+        requestAnimationFrame(() => { area.selectionStart = area.selectionEnd = start + 2; });
+      }} /> : <pre className="logs-text">{view.data.yaml}</pre>}
+    {(error || (editing && review)) && <div className="yaml-review">
+      {error && <div className="modal-error">{error}</div>}
+      {editing && review && (reviewed ? (review.added || review.removed ? <><strong>{review.added} line{review.added === 1 ? "" : "s"} added, {review.removed} removed — accepted by the cluster (dry run)</strong><DiffView diff={review.diff} /></> : <span>No changes compared to what is live.</span>) : <span className="field-note">You changed the YAML since the review — review again before applying.</span>)}
+    </div>}
+    {!editing && view.data.versions.length > 0 && <div className="version-list"><section className="detail-section"><h3>Versions edited in KubeMan</h3><div className="mini-table">
+      {view.data.versions.map((item) => <div key={item.id}>
+        <button className="mini-row" onClick={() => setOpenVersion((current) => current === item.id ? "" : item.id)}><span className={`dot ${item.action === "restore" ? "" : "ok"}`} /><b>{item.action === "restore" ? "Restored" : "Edited"} by {item.user}</b><span>+{item.added} −{item.removed}</span><span>{ago(item.at)} ago</span><span>{openVersion === item.id ? "▾" : "▸"}</span></button>
+        {openVersion === item.id && <VersionDetail query={`${base}&id=${encodeURIComponent(item.id)}`} canManage={canManage} busy={busy === "restore"} restore={() => doRestore(item.id)} />}
+      </div>)}
+    </div></section></div>}
+  </div>;
+}
+
+function VersionDetail({ query, canManage, busy, restore }: { query: string; canManage: boolean; busy: boolean; restore: () => void }) {
+  const view = useClusterData<VersionView>(`/_km/k8s/version?${query}`, 0, 0);
+  if (!view.data) return <div className="tile-state small">{view.error ? <p>{view.error}</p> : <i className="tile-spinner" />}</div>;
+  return <div className="audit-detail"><DiffView diff={view.data.diff || "(no textual change)"} />{canManage && <button className="secondary" disabled={busy} onClick={restore}>{busy ? "Restoring…" : "Restore the state before this change"}</button>}</div>;
 }
 
 function HistoryList({ rows }: { rows: HistoryRow[] }) {
@@ -237,8 +317,10 @@ function HistoryList({ rows }: { rows: HistoryRow[] }) {
 
 export type FlowNode = {
   id: string; kind: string; type: string; name: string; namespace: string; role: string; column: number;
-  healthy: boolean; detail: string; issues: string[]; badges: string[]; iamRole?: string;
+  healthy: boolean; detail: string; issues: string[]; badges: string[]; iamRole?: string; check?: DepCheck;
 };
+type DepCheck = { state: "found" | "missing" | "outside" | "denied" | "error" | "unchecked"; status?: string; summary: string; facts: [string, string][]; sameVpc?: boolean | null; issues: [string, string][]; consoleUrl?: string };
+type DepChecks = { accountId: string; region: string; vpcId: string; results: Record<string, DepCheck>; checkedAt: string };
 type FlowEdge = { from: string; to: string; kind: "traffic" | "calls" | "uses" | "storage"; label: string };
 type FlowData = {
   direction: "all" | "inbound" | "outbound"; columns: string[]; nodes: FlowNode[]; edges: FlowEdge[];
@@ -277,7 +359,25 @@ export function FlowView({ context, namespace, namespaces, chooseNamespace, revi
   const [scale, setScale] = useState(fit);
   const url = `/_km/k8s/flow?context=${encodeURIComponent(context)}&namespace=${encodeURIComponent(namespace)}&direction=${direction}&system=${showSystem ? "show" : "hide"}`;
   const flow = useClusterData<FlowData>(url, 30000, revision);
-  const data = flow.data;
+  const hasAws = Boolean(flow.data?.nodes.some((node) => node.role === "external" && node.type !== "External"));
+  // AWS lookups of the dependencies, in the cluster's own account and region (cached 2 minutes server-side).
+  const checks = useClusterData<DepChecks>(hasAws && direction !== "inbound" ? `/_km/k8s/dependencies?context=${encodeURIComponent(context)}&namespace=${encodeURIComponent(namespace)}&system=${showSystem ? "show" : "hide"}` : "", 120000, revision);
+  const data = useMemo(() => {
+    if (!flow.data) return null;
+    const results = checks.data?.results ?? {};
+    return {
+      ...flow.data, nodes: flow.data.nodes.map((node) => {
+        const check = results[node.id];
+        if (!check) return node;
+        const tag = check.state === "found" ? (check.sameVpc === true ? "✓ same VPC" : check.sameVpc === false ? "✓ other VPC" : "✓ found") : check.state === "missing" ? "not found" : check.state === "outside" ? "not checked" : check.state === "denied" ? "no access" : "";
+        return {
+          ...node, check, detail: check.summary || node.detail, badges: tag ? [tag, ...node.badges] : node.badges,
+          issues: [...node.issues, ...check.issues.filter(([level]) => level !== "info").map(([, text]) => text)],
+          healthy: node.healthy && check.state !== "missing" && !check.issues.some(([level]) => level === "error"),
+        };
+      }),
+    };
+  }, [flow.data, checks.data]);
 
   function chooseDirection(value: FlowData["direction"]) {
     setDirection(value);
@@ -406,8 +506,8 @@ export function FlowView({ context, namespace, namespaces, chooseNamespace, revi
           </svg>
         </div>}
     <div className="flow-detail-bar">
-      <span className="flow-info">{chosen ? <><b>{chosen.type}</b> {chosen.namespace ? `${chosen.namespace}/` : ""}{chosen.name}{chosen.detail ? ` · ${chosen.detail}` : ""}{chosen.iamRole ? ` · IAM ${chosen.iamRole}` : ""}{chosen.issues.length ? <span className="status-bad"> · {chosen.issues.join(" · ")}</span> : null}{chosenRef && <button className="link-btn" onClick={() => open(chosenRef)}>Details ›</button>}</>
-        : data ? <>{data.truncated ? "Large graph: problems and the most connected boxes first; pick a namespace for all of it. " : ""}{typeCounts.length ? typeCounts.map(([type, count]) => `${count} ${type}`).join(" · ") : "Click a box to trace its path; double-click for details."}{data.warnings.length ? ` · some objects hidden by permissions` : ""}</> : ""}</span>
+      <span className="flow-info">{chosen ? <><b>{chosen.type}</b> {chosen.namespace ? `${chosen.namespace}/` : ""}{chosen.name}{chosen.detail ? ` · ${chosen.detail}` : ""}{chosen.check?.facts.length ? ` · ${chosen.check.facts.slice(0, 4).map(([label, value]) => `${label}: ${value}`).join(" · ")}` : ""}{chosen.iamRole ? ` · IAM ${chosen.iamRole}` : ""}{chosen.issues.length ? <span className="status-bad"> · {chosen.issues.join(" · ")}</span> : null}{chosenRef && <button className="link-btn" onClick={() => open(chosenRef)}>Details ›</button>}{chosen.check?.consoleUrl && <a className="link-btn" href={chosen.check.consoleUrl} target="_blank" rel="noreferrer">AWS console ↗</a>}</>
+        : data ? <>{data.truncated ? "Large graph: problems and the most connected boxes first; pick a namespace for all of it. " : ""}{typeCounts.length ? typeCounts.map(([type, count]) => `${count} ${type}`).join(" · ") : "Click a box to trace its path; double-click for details."}{data.warnings.length ? ` · some objects hidden by permissions` : ""}{checks.data ? ` · AWS checked in ${checks.data.accountId} / ${checks.data.region}` : hasAws && checks.refreshing ? " · checking AWS…" : ""}</> : ""}</span>
       <span className="flow-tools"><span className="flow-legend"><i className="traffic" />traffic<i className="calls" />calls<i className="uses" />uses<i className="storage" />storage</span><button className="tiny-btn" title="Zoom out" aria-label="Zoom out" onClick={() => setScale((value) => Math.max(0.35, value - 0.15))}>−</button><button className="tiny-btn" title="Reset zoom" aria-label="Reset zoom" onClick={() => setScale(fit)}>◎</button><button className="tiny-btn" title="Zoom in" aria-label="Zoom in" onClick={() => setScale((value) => Math.min(1.8, value + 0.15))}>＋</button></span>
     </div>
   </div>;

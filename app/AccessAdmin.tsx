@@ -1,7 +1,7 @@
 "use client";
 
 import { type FormEvent, useCallback, useEffect, useMemo, useState } from "react";
-import { type AuditEvent, type Member, type PermissionInfo, type Role, type User, api, can } from "./api";
+import { type Member, type PermissionInfo, type Role, type User, api, can } from "./api";
 
 function initials(name: string) { return name.split(/[\s@.]+/).filter(Boolean).map((part) => part[0]).join("").slice(0, 2).toUpperCase(); }
 
@@ -169,28 +169,4 @@ export function InviteModal({ access, close, done }: { access: Access; close: ()
       {error && <div className="modal-error">{error}</div>}</div>
     <div className="modal-foot"><button type="button" className="secondary" onClick={close} disabled={busy}>Cancel</button><button type="submit" className="primary" disabled={busy}>{busy ? "Adding…" : "Add member"}</button></div>
   </form></div>;
-}
-
-const ACTION_LABELS: Record<string, string> = {
-  "login": "Signed in", "login.denied": "Sign-in denied", "system.initialized": "System initialized",
-  "user.invited": "Invited member", "user.autoprovisioned": "Auto-created member", "user.role_changed": "Changed role",
-  "user.status_changed": "Changed status", "user.removed": "Removed member",
-  "role.created": "Created role", "role.updated": "Updated role", "role.deleted": "Deleted role",
-};
-
-export function AuditPanel() {
-  const [events, setEvents] = useState<AuditEvent[]>([]);
-  const [error, setError] = useState("");
-  const [opened, setOpened] = useState(false);
-
-  useEffect(() => {
-    if (!opened) return;
-    api<{ events: AuditEvent[] }>("/api/audit?limit=100").then((result) => setEvents(result.events)).catch((failure: Error) => setError(failure.message));
-  }, [opened]);
-
-  return <details className="admin-card admin-fold" onToggle={(event) => event.currentTarget.open && setOpened(true)}><summary><div><strong>Audit log</strong><span>Sign-ins, membership and role changes</span></div><b>Latest {events.length || ""}</b></summary>
-    <div className="admin-card-body">{error && <div className="access-error">{error}</div>}
-      <div className="audit-list">{events.map((event) => <div className="audit-row" key={event.id}><time>{new Date(event.at * 1000).toLocaleString()}</time><strong>{ACTION_LABELS[event.action] ?? event.action}</strong><span>{event.target || "—"}</span><small>by {event.actor || "system"}{event.detail ? ` · ${Object.entries(event.detail).map(([key, value]) => `${key}: ${String(value)}`).join(", ")}` : ""}</small></div>)}
-        {opened && !events.length && !error && <div className="access-empty">No events yet.</div>}</div>
-    </div></details>;
 }
